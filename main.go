@@ -34,7 +34,8 @@ import (
 const (
 	maxBodyBytes    = 64 << 10 // 64 KB
 	webhookQueueCap = 100
-	webhookWorkers  = 2
+	webhookWorkers     = 2
+	internalWebhookCap = 50
 	watchdogEvery   = 30 * time.Second
 	watchdogAfter   = 2 * time.Minute
 )
@@ -58,11 +59,14 @@ type Gateway struct {
 	qrBase64            string
 	pairCode            string
 	lastError           string
-	webhookURL          string
-	webhookFile         string
-	httpClient          *http.Client
-	webhookCh           chan webhookJob
-	webhookStarted      bool
+	webhookURL             string
+	webhookFile            string
+	internalWebhookEnabled bool
+	internalWebhookFile    string
+	internalWebhookBuf     []WebhookPayload
+	httpClient             *http.Client
+	webhookCh              chan webhookJob
+	webhookStarted         bool
 	restartingQR        bool
 	permanentDisconnect bool
 	downSince           time.Time
@@ -137,6 +141,15 @@ func main() {
 		}
 	}
 
+	internalWebhookFile := filepath.Join(filepath.Dir(dbPath), "webhook_internal.txt")
+	internalWebhookEnabled := false
+	if v := strings.TrimSpace(strings.ToLower(os.Getenv("WEBHOOK_INTERNAL"))); v != "" {
+		internalWebhookEnabled = v == "1" || v == "true" || v == "on" || v == "yes"
+	} else if b, err := os.ReadFile(internalWebhookFile); err == nil {
+		s := strings.TrimSpace(strings.ToLower(string(b)))
+		internalWebhookEnabled = s == "1" || s == "true" || s == "on"
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -146,17 +159,24 @@ func main() {
 		deviceName:  deviceName,
 		pairClient:  pairClient,
 		status:      "initializing",
-		webhookURL:  webhookURL,
-		webhookFile: webhookFile,
+		webhookURL:             webhookURL,
+		webhookFile:            webhookFile,
+		internalWebhookEnabled: internalWebhookEnabled,
+		internalWebhookFile:    internalWebhookFile,
 		httpClient:  &http.Client{Timeout: 10 * time.Second},
 	}
 
 	// Lazy: worker webhook hanya dijalankan bila webhook URL benar-benar diisi
 	if webhookURL != "" {
 		gw.ensureWebhookWorkers()
-		log.Printf("Webhook aktif: %s", webhookURL)
+		log.Printf("Webhook eksternal aktif: %s", webhookURL)
 	} else {
-		log.Println("Webhook nonaktif (URL kosong — worker tidak dijalankan untuk menghemat resource)")
+		log.Println("Webhook eksternal nonaktif (URL kosong — worker tidak dijalankan)")
+	}
+	if internalWebhookEnabled {
+		log.Printf("Webhook internal aktif (buffer RAM maks %d pesan)", internalWebhookCap)
+	} else {
+		log.Println("Webhook internal nonaktif (default OFF untuk hemat RAM)")
 	}
 
 	if err := gw.initClient(ctx); err != nil {
@@ -171,6 +191,8 @@ func main() {
 	mux.HandleFunc("/status", gw.handleStatus)
 	mux.HandleFunc("/pair", gw.handlePair)
 	mux.HandleFunc("/webhook", gw.handleWebhook)
+	mux.HandleFunc("/webhook/internal", gw.handleInternalWebhook)
+	mux.HandleFunc("/webhook/internal/toggle", gw.handleInternalWebhookToggle)
 	mux.HandleFunc("/groups", gw.handleGroups)
 	mux.HandleFunc("/send", gw.handleSend)
 	mux.HandleFunc("/logout", gw.handleLogout)
@@ -529,10 +551,11 @@ func (g *Gateway) handleEvent(raw interface{}) {
 		}
 		g.mu.RLock()
 		hook := g.webhookURL
+		internalOn := g.internalWebhookEnabled
 		cli := g.client
 		ch := g.webhookCh
 		g.mu.RUnlock()
-		if hook == "" || ch == nil {
+		if !internalOn && (hook == "" || ch == nil) {
 			return
 		}
 		text := extractText(evt.Message)
@@ -560,12 +583,32 @@ func (g *Gateway) handleEvent(raw interface{}) {
 			Timestamp:  evt.Info.Timestamp.UTC().Format(time.RFC3339),
 		}
 
-		select {
-		case ch <- webhookJob{url: hook, payload: payload}:
-		default:
-			log.Printf("antrean webhook penuh, pesan %s dijatuhkan", payload.ID)
+		if internalOn {
+			g.pushInternalWebhook(payload)
+		}
+
+		if hook != "" && ch != nil {
+			select {
+			case ch <- webhookJob{url: hook, payload: payload}:
+			default:
+				log.Printf("antrean webhook penuh, pesan %s dijatuhkan", payload.ID)
+			}
 		}
 	}
+}
+
+func (g *Gateway) pushInternalWebhook(payload WebhookPayload) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.internalWebhookEnabled {
+		return
+	}
+	if len(g.internalWebhookBuf) >= internalWebhookCap {
+		copy(g.internalWebhookBuf, g.internalWebhookBuf[1:])
+		g.internalWebhookBuf[len(g.internalWebhookBuf)-1] = payload
+		return
+	}
+	g.internalWebhookBuf = append(g.internalWebhookBuf, payload)
 }
 
 func resolvePN(ctx context.Context, cli *whatsmeow.Client, jid, alt types.JID) types.JID {
@@ -681,6 +724,8 @@ func (g *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	pair := g.pairCode
 	lastErr := g.lastError
 	hook := g.webhookURL
+	internalOn := g.internalWebhookEnabled
+	internalCount := len(g.internalWebhookBuf)
 	perm := g.permanentDisconnect
 	g.mu.RUnlock()
 
@@ -707,8 +752,11 @@ func (g *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"qr_base64":      qr,
 		"pair_code":      pair,
 		"last_error":     lastErr,
-		"webhook_url":    hook,
-		"webhook_active": hook != "",
+		"webhook_url":              hook,
+		"webhook_active":           hook != "",
+		"webhook_internal_enabled": internalOn,
+		"webhook_internal_count":   internalCount,
+		"webhook_internal_limit":   internalWebhookCap,
 	})
 }
 
@@ -796,6 +844,77 @@ func (g *Gateway) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"webhook_url":    url,
 		"webhook_active": url != "",
+	})
+}
+
+func (g *Gateway) handleInternalWebhook(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		g.mu.RLock()
+		enabled := g.internalWebhookEnabled
+		n := len(g.internalWebhookBuf)
+		items := make([]WebhookPayload, n)
+		// Terbaru di urutan pertama
+		for i := 0; i < n; i++ {
+			items[i] = g.internalWebhookBuf[n-1-i]
+		}
+		g.mu.RUnlock()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"enabled": enabled,
+			"count":   n,
+			"limit":   internalWebhookCap,
+			"items":   items,
+		})
+	case http.MethodDelete:
+		g.mu.Lock()
+		g.internalWebhookBuf = nil
+		enabled := g.internalWebhookEnabled
+		g.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"enabled": enabled,
+			"count":   0,
+			"limit":   internalWebhookCap,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan GET atau DELETE"})
+	}
+}
+
+func (g *Gateway) handleInternalWebhookToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
+		return
+	}
+	g.mu.RLock()
+	file := g.internalWebhookFile
+	g.mu.RUnlock()
+	val := "0"
+	if req.Enabled {
+		val = "1"
+	}
+	if err := os.WriteFile(file, []byte(val), 0o600); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menyimpan status webhook internal: " + err.Error()})
+		return
+	}
+	g.mu.Lock()
+	g.internalWebhookEnabled = req.Enabled
+	if !req.Enabled {
+		g.internalWebhookBuf = nil
+	}
+	count := len(g.internalWebhookBuf)
+	g.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"enabled": req.Enabled,
+		"count":   count,
+		"limit":   internalWebhookCap,
 	})
 }
 
@@ -955,6 +1074,13 @@ const indexHTML = `<!doctype html>
     .oktxt { color: #15803d; }
     .group-item { font-size: 13px; padding: 6px 8px; border: 1px solid #e6e9ef; border-radius: 6px; margin-top: 6px; cursor: pointer; background: #fafbfc; }
     .group-item:hover { background: #eef6ff; }
+    .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex-shrink: 0; }
+    .switch input { opacity: 0; width: 0; height: 0; margin: 0; }
+    .slider { position: absolute; cursor: pointer; inset: 0; background: #cbd5e1; border-radius: 999px; transition: .2s; }
+    .slider:before { position: absolute; content: ""; height: 18px; width: 18px; left: 3px; bottom: 3px; background: #fff; border-radius: 50%; transition: .2s; }
+    .switch input:checked + .slider { background: #16a34a; }
+    .switch input:checked + .slider:before { transform: translateX(18px); }
+    .hook-item { font-size: 12px; padding: 7px 9px; border: 1px solid #e6e9ef; border-radius: 6px; margin-top: 6px; background: #fafbfc; word-break: break-word; }
     .hidden { display: none; }
   </style>
 </head>
@@ -1001,6 +1127,26 @@ const indexHTML = `<!doctype html>
       <button class="sec" onclick="saveWebhook(true)">Nonaktifkan</button>
     </div>
     <div id="hookMsg" class="msg"></div>
+    <hr style="border:none;border-top:1px solid #eef0f4;margin:14px 0;" />
+    <div class="row">
+      <div>
+        <strong style="font-size:14px;">Webhook Internal (Default)</strong>
+        <div id="internalInfo" class="muted" style="margin-top:2px;">Buffer RAM maks 50 pesan (0/50)</div>
+      </div>
+      <div class="row" style="gap:8px;">
+        <span id="internalBadge" class="badge">Nonaktif</span>
+        <label class="switch" title="Aktifkan/nonaktifkan webhook internal">
+          <input id="internalSwitch" type="checkbox" onchange="toggleInternalWebhook(this.checked)" />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </div>
+    <div class="btn-row">
+      <button class="sec small" onclick="loadInternalWebhook()">Lihat Pesan</button>
+      <button class="sec small" onclick="clearInternalWebhook()">Bersihkan</button>
+    </div>
+    <div id="internalMsg" class="msg"></div>
+    <div id="internalList"></div>
   </div>
 
   <div class="card">
@@ -1034,6 +1180,16 @@ const indexHTML = `<!doctype html>
       hb.className = active ? 'badge ok' : 'badge';
     }
 
+    function updateInternalUI(enabled, count, limit) {
+      const sw = document.getElementById('internalSwitch');
+      const ib = document.getElementById('internalBadge');
+      const info = document.getElementById('internalInfo');
+      sw.checked = !!enabled;
+      ib.textContent = enabled ? 'Aktif' : 'Nonaktif';
+      ib.className = enabled ? 'badge ok' : 'badge';
+      info.textContent = 'Buffer RAM maks ' + (limit || 50) + ' pesan (' + (count || 0) + '/' + (limit || 50) + ')';
+    }
+
     async function refresh() {
       let isConnected = false;
       try {
@@ -1046,6 +1202,7 @@ const indexHTML = `<!doctype html>
         const topErr = document.getElementById('topErr');
         topErr.textContent = d.last_error || '';
         updateHookBadge(!!d.webhook_active);
+        updateInternalUI(!!d.webhook_internal_enabled, d.webhook_internal_count || 0, d.webhook_internal_limit || 50);
         if (!hookLoaded) {
           document.getElementById('webhook').value = d.webhook_url || '';
           hookLoaded = true;
@@ -1131,6 +1288,96 @@ const indexHTML = `<!doctype html>
       } else {
         msg.className = 'msg err';
         msg.textContent = d.error || 'Gagal menyimpan webhook.';
+      }
+    }
+
+    async function toggleInternalWebhook(enabled) {
+      const msg = document.getElementById('internalMsg');
+      msg.className = 'msg';
+      msg.textContent = 'Menyimpan...';
+      try {
+        const res = await fetch('/webhook/internal/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled })
+        });
+        const d = await res.json();
+        if (res.ok) {
+          updateInternalUI(!!d.enabled, d.count || 0, d.limit || 50);
+          if (!d.enabled) document.getElementById('internalList').innerHTML = '';
+          msg.className = 'msg oktxt';
+          msg.textContent = d.enabled ? 'Webhook internal diaktifkan.' : 'Webhook internal dinonaktifkan (buffer dikosongkan).';
+        } else {
+          document.getElementById('internalSwitch').checked = !enabled;
+          msg.className = 'msg err';
+          msg.textContent = d.error || 'Gagal mengubah status.';
+        }
+      } catch (e) {
+        document.getElementById('internalSwitch').checked = !enabled;
+        msg.className = 'msg err';
+        msg.textContent = 'Gagal terhubung ke server.';
+      }
+    }
+
+    async function loadInternalWebhook() {
+      const msg = document.getElementById('internalMsg');
+      const box = document.getElementById('internalList');
+      box.innerHTML = '';
+      try {
+        const res = await fetch('/webhook/internal');
+        const d = await res.json();
+        if (!res.ok) {
+          msg.className = 'msg err';
+          msg.textContent = d.error || 'Gagal memuat pesan.';
+          return;
+        }
+        updateInternalUI(!!d.enabled, d.count || 0, d.limit || 50);
+        if (!d.items || !d.items.length) {
+          msg.className = 'msg';
+          msg.textContent = d.enabled ? 'Belum ada pesan teks masuk di buffer.' : 'Webhook internal sedang nonaktif.';
+          return;
+        }
+        msg.textContent = '';
+        d.items.forEach(item => {
+          const el = document.createElement('div');
+          el.className = 'hook-item';
+          const hdr = document.createElement('strong');
+          hdr.textContent = (item.sender_name || item.from) + (item.is_group ? ' [Grup]' : '') + ' · ' + item.timestamp;
+          const meta = document.createElement('div');
+          meta.className = 'muted';
+          meta.style.marginTop = '2px';
+          meta.textContent = 'chat: ' + item.chat + ' | from: ' + item.from;
+          const txt = document.createElement('div');
+          txt.style.marginTop = '4px';
+          txt.textContent = item.text;
+          el.appendChild(hdr);
+          el.appendChild(meta);
+          el.appendChild(txt);
+          box.appendChild(el);
+        });
+      } catch (e) {
+        msg.className = 'msg err';
+        msg.textContent = 'Gagal memuat pesan.';
+      }
+    }
+
+    async function clearInternalWebhook() {
+      const msg = document.getElementById('internalMsg');
+      try {
+        const res = await fetch('/webhook/internal', { method: 'DELETE' });
+        const d = await res.json();
+        if (res.ok) {
+          updateInternalUI(!!d.enabled, 0, d.limit || 50);
+          document.getElementById('internalList').innerHTML = '';
+          msg.className = 'msg oktxt';
+          msg.textContent = 'Buffer webhook internal dibersihkan.';
+        } else {
+          msg.className = 'msg err';
+          msg.textContent = d.error || 'Gagal membersihkan buffer.';
+        }
+      } catch (e) {
+        msg.className = 'msg err';
+        msg.textContent = 'Gagal membersihkan buffer.';
       }
     }
 
@@ -1244,7 +1491,7 @@ const docHTML = `<!doctype html>
       <li>Buka halaman utama (<code>/</code>), lalu login menggunakan Basic Auth (username bebas, password = nilai env <code>API_KEY</code>).</li>
       <li>Jika status <strong>Belum terhubung</strong>, scan <strong>QR Code</strong> atau masukkan nomor HP (<code>08...</code> atau <code>628...</code>) lalu tekan <strong>Minta Kode Pairing</strong>.</li>
       <li>Setelah <strong>Terhubung</strong>, gunakan form <strong>Kirim Pesan Teks</strong> untuk tes kirim ke nomor personal atau grup (klik <strong>Muat Daftar Grup</strong> untuk mengambil JID <code>@g.us</code>).</li>
-      <li><em>Opsional:</em> isi URL webhook untuk menerima pesan teks masuk. Jika dikosongkan/dinonaktifkan, tidak ada webhook default dan worker tidak dijalankan untuk menghemat resource.</li>
+      <li><em>Opsional:</em> gunakan <strong>Webhook Eksternal</strong> (URL tujuan) atau aktifkan switch <strong>Webhook Internal (Default)</strong> untuk menampung hingga 50 pesan teks masuk terbaru di RAM (tidak disimpan ke SQLite). Keduanya bisa aktif bersamaan atau dimatikan untuk menghemat resource.</li>
     </ol>
     <p class="muted">Dashboard otomatis memeriksa <code>/status</code> tiap 5 detik saat pairing, melambat menjadi tiap 30 detik saat sudah terhubung, dan berhenti sementara saat tab browser tidak aktif.</p>
   </div>
@@ -1268,7 +1515,10 @@ const docHTML = `<!doctype html>
         <tr><td><code>GET</code></td><td><code>/doc</code></td><td>Halaman dokumentasi ini</td></tr>
         <tr><td><code>GET</code></td><td><code>/status</code></td><td>Status koneksi, JID akun, QR base64, kode pairing, dan status webhook</td></tr>
         <tr><td><code>POST</code></td><td><code>/pair</code></td><td>Minta kode pairing 8 karakter: <code>{"phone":"08123456789"}</code></td></tr>
-        <tr><td><code>POST</code></td><td><code>/webhook</code></td><td>Aktifkan / nonaktifkan webhook: <code>{"url":"https://..."}</code> atau <code>{"url":""}</code></td></tr>
+        <tr><td><code>POST</code></td><td><code>/webhook</code></td><td>Aktifkan / nonaktifkan webhook eksternal: <code>{"url":"https://..."}</code> atau <code>{"url":""}</code></td></tr>
+        <tr><td><code>GET</code></td><td><code>/webhook/internal</code></td><td>Ambil status &amp; isi buffer webhook internal (maks 50 pesan terbaru di RAM)</td></tr>
+        <tr><td><code>DELETE</code></td><td><code>/webhook/internal</code></td><td>Kosongkan buffer webhook internal</td></tr>
+        <tr><td><code>POST</code></td><td><code>/webhook/internal/toggle</code></td><td>Switch ON/OFF webhook internal: <code>{"enabled":true}</code> atau <code>{"enabled":false}</code></td></tr>
         <tr><td><code>GET</code></td><td><code>/groups</code></td><td>Daftar grup WA yang diikuti (<code>name</code> dan <code>jid</code>)</td></tr>
         <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim pesan teks ke nomor personal atau grup</td></tr>
         <tr><td><code>POST</code></td><td><code>/logout</code></td><td>Logout &amp; reset sesi lokal (kembali ke pairing QR)</td></tr>
@@ -1288,10 +1538,16 @@ const docHTML = `<!doctype html>
   -d '{"to":"1203630xxxxxxxxx@g.us","text":"Halo grup!"}'</code></pre>
     <p><strong>Cek status koneksi:</strong></p>
     <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" {{HOST}}/status</code></pre>
-    <p><strong>Nonaktifkan webhook:</strong></p>
+    <p><strong>Nonaktifkan webhook eksternal:</strong></p>
     <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/webhook \
   -H "Content-Type: application/json" \
   -d '{"url":""}'</code></pre>
+    <p><strong>Aktifkan / nonaktifkan webhook internal (switch):</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/webhook/internal/toggle \
+  -H "Content-Type: application/json" \
+  -d '{"enabled":true}'</code></pre>
+    <p><strong>Lihat pesan di webhook internal:</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" {{HOST}}/webhook/internal</code></pre>
   </div>
 
   <div class="card">
@@ -1319,7 +1575,8 @@ const docHTML = `<!doctype html>
         <tr><td><code>API_KEY</code></td><td>Ya</td><td>Password Basic Auth. Server menolak start jika kosong.</td></tr>
         <tr><td><code>DB_PATH</code></td><td>Tidak</td><td>Lokasi SQLite sesi (default <code>/data/session.db</code> jika folder <code>/data</code> ada).</td></tr>
         <tr><td><code>PORT</code></td><td>Tidak</td><td>Port HTTP (default <code>8080</code>).</td></tr>
-        <tr><td><code>WEBHOOK_URL</code></td><td>Tidak</td><td>URL webhook awal. Bila diisi, menimpa nilai dari Web UI tiap restart.</td></tr>
+        <tr><td><code>WEBHOOK_URL</code></td><td>Tidak</td><td>URL webhook eksternal awal. Bila diisi, menimpa nilai dari Web UI tiap restart.</td></tr>
+        <tr><td><code>WEBHOOK_INTERNAL</code></td><td>Tidak</td><td><code>true</code>/<code>false</code> untuk status awal webhook internal (default <code>false</code>, menimpa switch Web UI tiap restart).</td></tr>
         <tr><td><code>DEVICE_NAME</code></td><td>Tidak</td><td>Nama perangkat di <em>Perangkat Tertaut</em> (default <code>Chrome (Linux)</code>).</td></tr>
         <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, <code>OPERA</code>, <code>IPAD</code>, atau <code>ANDROID_TABLET</code>.</td></tr>
       </tbody>
