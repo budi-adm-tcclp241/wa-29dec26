@@ -1223,6 +1223,7 @@ const docHTML = `<!doctype html>
     th { background: #f6f7f9; }
     code { background: #f1f3f6; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
     pre { background: #181a1f; color: #f3f4f6; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12.5px; line-height: 1.45; }
+    pre code { background: none; color: inherit; padding: 0; border-radius: 0; font-size: inherit; }
     .muted { font-size: 12px; color: #5b6472; }
   </style>
 </head>
