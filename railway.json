@@ -5,6 +5,7 @@
   },
   "deploy": {
     "overlapSeconds": 0,
+    "drainingSeconds": 15,
     "restartPolicyType": "ON_FAILURE",
     "restartPolicyMaxRetries": 10
   }
