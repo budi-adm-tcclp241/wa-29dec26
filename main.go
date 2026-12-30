@@ -79,7 +79,7 @@ type WebhookPayload struct {
 func resolveDevicePlatform(raw string) (waCompanionReg.DeviceProps_PlatformType, whatsmeow.PairClientType, string) {
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case "DESKTOP":
-		return waCompanionReg.DeviceProps_DESKTOP, whatsmeow.PairClientDesktop, "DESKTOP"
+		return waCompanionReg.DeviceProps_DESKTOP, whatsmeow.PairClientElectron, "DESKTOP"
 	case "FIREFOX":
 		return waCompanionReg.DeviceProps_FIREFOX, whatsmeow.PairClientFirefox, "FIREFOX"
 	case "SAFARI":
