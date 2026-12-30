@@ -90,6 +90,10 @@ func resolveDevicePlatform(raw string) (waCompanionReg.DeviceProps_PlatformType,
 		return waCompanionReg.DeviceProps_EDGE, whatsmeow.PairClientEdge, "EDGE"
 	case "OPERA":
 		return waCompanionReg.DeviceProps_OPERA, whatsmeow.PairClientOpera, "OPERA"
+	case "IPAD":
+		return waCompanionReg.DeviceProps_IPAD, whatsmeow.PairClientSafari, "IPAD"
+	case "ANDROID_TABLET":
+		return waCompanionReg.DeviceProps_ANDROID_TABLET, whatsmeow.PairClientAndroid, "ANDROID_TABLET"
 	default:
 		return waCompanionReg.DeviceProps_CHROME, whatsmeow.PairClientChrome, "CHROME"
 	}
@@ -1316,7 +1320,7 @@ const docHTML = `<!doctype html>
         <tr><td><code>PORT</code></td><td>Tidak</td><td>Port HTTP (default <code>8080</code>).</td></tr>
         <tr><td><code>WEBHOOK_URL</code></td><td>Tidak</td><td>URL webhook awal. Bila diisi, menimpa nilai dari Web UI tiap restart.</td></tr>
         <tr><td><code>DEVICE_NAME</code></td><td>Tidak</td><td>Nama perangkat di <em>Perangkat Tertaut</em> (default <code>Chrome (Linux)</code>).</td></tr>
-        <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, atau <code>OPERA</code>.</td></tr>
+        <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, <code>OPERA</code>, <code>IPAD</code>, atau <code>ANDROID_TABLET</code>.</td></tr>
       </tbody>
     </table>
     <p class="muted">Perubahan <code>DEVICE_NAME</code> / <code>DEVICE_PLATFORM</code> hanya berlaku untuk pairing baru.</p>
