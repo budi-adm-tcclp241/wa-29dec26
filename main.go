@@ -49,6 +49,7 @@ type webhookJob struct {
 type Gateway struct {
 	initMu              sync.Mutex
 	mu                  sync.RWMutex
+	appCtx              context.Context
 	container           *sqlstore.Container
 	client              *whatsmeow.Client
 	deviceName          string
@@ -61,6 +62,7 @@ type Gateway struct {
 	webhookFile         string
 	httpClient          *http.Client
 	webhookCh           chan webhookJob
+	webhookStarted      bool
 	restartingQR        bool
 	permanentDisconnect bool
 	downSince           time.Time
@@ -131,7 +133,11 @@ func main() {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	gw := &Gateway{
+		appCtx:      ctx,
 		container:   container,
 		deviceName:  deviceName,
 		pairClient:  pairClient,
@@ -139,14 +145,14 @@ func main() {
 		webhookURL:  webhookURL,
 		webhookFile: webhookFile,
 		httpClient:  &http.Client{Timeout: 10 * time.Second},
-		webhookCh:   make(chan webhookJob, webhookQueueCap),
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	for i := 0; i < webhookWorkers; i++ {
-		go gw.webhookWorker(ctx)
+	// Lazy: worker webhook hanya dijalankan bila webhook URL benar-benar diisi
+	if webhookURL != "" {
+		gw.ensureWebhookWorkers()
+		log.Printf("Webhook aktif: %s", webhookURL)
+	} else {
+		log.Println("Webhook nonaktif (URL kosong — worker tidak dijalankan untuk menghemat resource)")
 	}
 
 	if err := gw.initClient(ctx); err != nil {
@@ -157,6 +163,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", gw.handleUI)
+	mux.HandleFunc("/doc", gw.handleDoc)
 	mux.HandleFunc("/status", gw.handleStatus)
 	mux.HandleFunc("/pair", gw.handlePair)
 	mux.HandleFunc("/webhook", gw.handleWebhook)
@@ -192,6 +199,22 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+func (g *Gateway) ensureWebhookWorkers() {
+	g.mu.Lock()
+	if g.webhookStarted {
+		g.mu.Unlock()
+		return
+	}
+	g.webhookCh = make(chan webhookJob, webhookQueueCap)
+	g.webhookStarted = true
+	ctx := g.appCtx
+	g.mu.Unlock()
+
+	for i := 0; i < webhookWorkers; i++ {
+		go g.webhookWorker(ctx)
+	}
 }
 
 func authMiddleware(key string, next http.Handler) http.Handler {
@@ -500,15 +523,16 @@ func (g *Gateway) handleEvent(raw interface{}) {
 		if chatServer != types.DefaultUserServer && chatServer != types.GroupServer && chatServer != types.HiddenUserServer {
 			return
 		}
-		text := extractText(evt.Message)
-		if text == "" {
-			return
-		}
 		g.mu.RLock()
 		hook := g.webhookURL
 		cli := g.client
+		ch := g.webhookCh
 		g.mu.RUnlock()
-		if hook == "" {
+		if hook == "" || ch == nil {
+			return
+		}
+		text := extractText(evt.Message)
+		if text == "" {
 			return
 		}
 
@@ -533,7 +557,7 @@ func (g *Gateway) handleEvent(raw interface{}) {
 		}
 
 		select {
-		case g.webhookCh <- webhookJob{url: hook, payload: payload}:
+		case ch <- webhookJob{url: hook, payload: payload}:
 		default:
 			log.Printf("antrean webhook penuh, pesan %s dijatuhkan", payload.ID)
 		}
@@ -673,13 +697,14 @@ func (g *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":      st,
-		"connected":   loggedIn,
-		"jid":         jid,
-		"qr_base64":   qr,
-		"pair_code":   pair,
-		"last_error":  lastErr,
-		"webhook_url": hook,
+		"status":         st,
+		"connected":      loggedIn,
+		"jid":            jid,
+		"qr_base64":      qr,
+		"pair_code":      pair,
+		"last_error":     lastErr,
+		"webhook_url":    hook,
+		"webhook_active": hook != "",
 	})
 }
 
@@ -758,10 +783,16 @@ func (g *Gateway) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menyimpan webhook: " + err.Error()})
 		return
 	}
+	if url != "" {
+		g.ensureWebhookWorkers()
+	}
 	g.mu.Lock()
 	g.webhookURL = url
 	g.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]string{"webhook_url": url})
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"webhook_url":    url,
+		"webhook_active": url != "",
+	})
 }
 
 func (g *Gateway) handleGroups(w http.ResponseWriter, r *http.Request) {
@@ -878,6 +909,11 @@ func (g *Gateway) handleUI(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(indexHTML))
 }
 
+func (g *Gateway) handleDoc(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte(docHTML))
+}
+
 const indexHTML = `<!doctype html>
 <html lang="id">
 <head>
@@ -891,7 +927,11 @@ const indexHTML = `<!doctype html>
     .card { background: #fff; border: 1px solid #e3e6eb; border-radius: 12px; padding: 18px; margin-bottom: 14px; }
     h1 { font-size: 20px; margin: 0 0 6px; }
     h2 { font-size: 15px; margin: 0 0 10px; }
+    a { color: #2563eb; text-decoration: none; }
+    a:hover { text-decoration: underline; }
     .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .btn-row { display: flex; gap: 8px; margin-top: 10px; }
+    .btn-row button { margin-top: 0; }
     .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e8ecf2; }
     .badge.ok { background: #d9f7e5; color: #0f6b36; }
     .badge.warn { background: #fff2cc; color: #7a5200; }
@@ -923,8 +963,13 @@ const indexHTML = `<!doctype html>
       </div>
       <div class="row">
         <span id="badge" class="badge">...</span>
+        <button class="small sec" onclick="refresh()">Refresh</button>
         <button id="logoutBtn" class="small danger hidden" onclick="doLogout()">Logout</button>
       </div>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <div id="pollInfo" class="muted"></div>
+      <a href="/doc" class="muted">Dokumentasi (/doc)</a>
     </div>
     <div id="topErr" class="msg err"></div>
   </div>
@@ -942,9 +987,15 @@ const indexHTML = `<!doctype html>
   </div>
 
   <div class="card">
-    <h2>Webhook Pesan Masuk (Teks Saja)</h2>
-    <input id="webhook" placeholder="https://example.com/webhook" />
-    <button class="sec" onclick="saveWebhook()">Simpan Webhook</button>
+    <div class="row">
+      <h2 style="margin:0;">Webhook Pesan Masuk (Teks Saja)</h2>
+      <span id="hookBadge" class="badge">Nonaktif</span>
+    </div>
+    <input id="webhook" placeholder="Kosongkan untuk menonaktifkan webhook" />
+    <div class="btn-row">
+      <button class="sec" onclick="saveWebhook(false)">Simpan &amp; Aktifkan</button>
+      <button class="sec" onclick="saveWebhook(true)">Nonaktifkan</button>
+    </div>
     <div id="hookMsg" class="msg"></div>
   </div>
 
@@ -960,7 +1011,27 @@ const indexHTML = `<!doctype html>
 
   <script>
     let hookLoaded = false;
+    let pollTimer = null;
+
+    function scheduleNext(isConnected) {
+      if (pollTimer) clearTimeout(pollTimer);
+      if (document.hidden) {
+        document.getElementById('pollInfo').textContent = 'Pembaruan otomatis dijeda (tab tidak aktif)';
+        return;
+      }
+      const ms = isConnected ? 30000 : 5000;
+      document.getElementById('pollInfo').textContent = 'Cek status tiap ' + (ms / 1000) + ' dtk';
+      pollTimer = setTimeout(refresh, ms);
+    }
+
+    function updateHookBadge(active) {
+      const hb = document.getElementById('hookBadge');
+      hb.textContent = active ? 'Aktif' : 'Nonaktif';
+      hb.className = active ? 'badge ok' : 'badge';
+    }
+
     async function refresh() {
+      let isConnected = false;
       try {
         const res = await fetch('/status');
         const d = await res.json();
@@ -970,11 +1041,13 @@ const indexHTML = `<!doctype html>
         const jid = document.getElementById('jid');
         const topErr = document.getElementById('topErr');
         topErr.textContent = d.last_error || '';
+        updateHookBadge(!!d.webhook_active);
         if (!hookLoaded) {
           document.getElementById('webhook').value = d.webhook_url || '';
           hookLoaded = true;
         }
         if (d.status === 'connected') {
+          isConnected = true;
           badge.textContent = 'Terhubung';
           badge.className = 'badge ok';
           jid.textContent = d.jid ? ('Akun: ' + d.jid) : 'Terhubung';
@@ -1007,7 +1080,14 @@ const indexHTML = `<!doctype html>
           }
         }
       } catch (e) {}
+      scheduleNext(isConnected);
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) refresh();
+      else if (pollTimer) clearTimeout(pollTimer);
+    });
+
     async function requestPair() {
       const phone = document.getElementById('phone').value.trim();
       const msg = document.getElementById('pairMsg');
@@ -1028,8 +1108,10 @@ const indexHTML = `<!doctype html>
       msg.textContent = 'Masukkan kode di atas ke WhatsApp → Perangkat Tertaut → Tautkan dengan nomor telepon.';
       refresh();
     }
-    async function saveWebhook() {
-      const url = document.getElementById('webhook').value.trim();
+
+    async function saveWebhook(disable) {
+      const input = document.getElementById('webhook');
+      const url = disable ? '' : input.value.trim();
       const msg = document.getElementById('hookMsg');
       const res = await fetch('/webhook', {
         method: 'POST',
@@ -1038,13 +1120,16 @@ const indexHTML = `<!doctype html>
       });
       const d = await res.json();
       if (res.ok) {
+        if (disable) input.value = '';
+        updateHookBadge(!!d.webhook_active);
         msg.className = 'msg oktxt';
-        msg.textContent = url ? 'Webhook disimpan.' : 'Webhook dikosongkan.';
+        msg.textContent = d.webhook_active ? 'Webhook diaktifkan.' : 'Webhook dinonaktifkan.';
       } else {
         msg.className = 'msg err';
         msg.textContent = d.error || 'Gagal menyimpan webhook.';
       }
     }
+
     async function sendMsg() {
       const to = document.getElementById('to').value.trim();
       const text = document.getElementById('text').value;
@@ -1066,6 +1151,7 @@ const indexHTML = `<!doctype html>
       out.textContent = 'Terkirim ke ' + d.to + ' (ID: ' + d.id + ')';
       document.getElementById('text').value = '';
     }
+
     async function loadGroups() {
       const box = document.getElementById('groupsList');
       box.innerHTML = '<div class="muted">Memuat grup...</div>';
@@ -1088,6 +1174,7 @@ const indexHTML = `<!doctype html>
         box.appendChild(div);
       });
     }
+
     async function doLogout() {
       if (!confirm('Logout dan hapus sesi saat ini?')) return;
       const res = await fetch('/logout', {
@@ -1102,8 +1189,145 @@ const indexHTML = `<!doctype html>
       }
       refresh();
     }
+
     refresh();
-    setInterval(refresh, 2500);
+  </script>
+</body>
+</html>
+`
+
+const docHTML = `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Dokumentasi — WA Gateway Slim</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 28px auto; padding: 0 16px; background: #f6f7f9; color: #181a1f; line-height: 1.55; }
+    .card { background: #fff; border: 1px solid #e3e6eb; border-radius: 12px; padding: 20px; margin-bottom: 14px; }
+    h1 { font-size: 22px; margin: 0 0 6px; }
+    h2 { font-size: 16px; margin: 0 0 10px; }
+    p, li { font-size: 14px; }
+    ul, ol { padding-left: 20px; margin: 6px 0; }
+    a { color: #2563eb; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #e6e9ef; vertical-align: top; }
+    th { background: #f6f7f9; }
+    code { background: #f1f3f6; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+    pre { background: #181a1f; color: #f3f4f6; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12.5px; line-height: 1.45; }
+    .muted { font-size: 12px; color: #5b6472; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="row">
+      <div>
+        <h1>Dokumentasi WA Gateway Slim</h1>
+        <div class="muted">Host aktif: <code id="host">...</code></div>
+      </div>
+      <a href="/">← Kembali ke Dashboard</a>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>1. Cara Penggunaan Cepat</h2>
+    <ol>
+      <li>Buka halaman utama (<code>/</code>), lalu login menggunakan Basic Auth (username bebas, password = nilai env <code>API_KEY</code>).</li>
+      <li>Jika status <strong>Belum terhubung</strong>, scan <strong>QR Code</strong> atau masukkan nomor HP (<code>08...</code> atau <code>628...</code>) lalu tekan <strong>Minta Kode Pairing</strong>.</li>
+      <li>Setelah <strong>Terhubung</strong>, gunakan form <strong>Kirim Pesan Teks</strong> untuk tes kirim ke nomor personal atau grup (klik <strong>Muat Daftar Grup</strong> untuk mengambil JID <code>@g.us</code>).</li>
+      <li><em>Opsional:</em> isi URL webhook untuk menerima pesan teks masuk. Jika dikosongkan/dinonaktifkan, tidak ada webhook default dan worker tidak dijalankan untuk menghemat resource.</li>
+    </ol>
+    <p class="muted">Dashboard otomatis memeriksa <code>/status</code> tiap 5 detik saat pairing, melambat menjadi tiap 30 detik saat sudah terhubung, dan berhenti sementara saat tab browser tidak aktif.</p>
+  </div>
+
+  <div class="card">
+    <h2>2. Autentikasi &amp; Header</h2>
+    <ul>
+      <li>Semua endpoint (termasuk <code>/</code> dan <code>/doc</code>) memakai <strong>HTTP Basic Auth</strong>: username bebas (mis. <code>admin</code>), password = <code>API_KEY</code>.</li>
+      <li>Semua request <code>POST</code> wajib mengirim header <code>Content-Type: application/json</code> (batas body 64 KB).</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>3. Daftar Endpoint API</h2>
+    <table>
+      <thead>
+        <tr><th>Method</th><th>Path</th><th>Keterangan</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>GET</code></td><td><code>/</code></td><td>Web UI (status, QR/pairing, webhook, kirim pesan, daftar grup)</td></tr>
+        <tr><td><code>GET</code></td><td><code>/doc</code></td><td>Halaman dokumentasi ini</td></tr>
+        <tr><td><code>GET</code></td><td><code>/status</code></td><td>Status koneksi, JID akun, QR base64, kode pairing, dan status webhook</td></tr>
+        <tr><td><code>POST</code></td><td><code>/pair</code></td><td>Minta kode pairing 8 karakter: <code>{"phone":"08123456789"}</code></td></tr>
+        <tr><td><code>POST</code></td><td><code>/webhook</code></td><td>Aktifkan / nonaktifkan webhook: <code>{"url":"https://..."}</code> atau <code>{"url":""}</code></td></tr>
+        <tr><td><code>GET</code></td><td><code>/groups</code></td><td>Daftar grup WA yang diikuti (<code>name</code> dan <code>jid</code>)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim pesan teks ke nomor personal atau grup</td></tr>
+        <tr><td><code>POST</code></td><td><code>/logout</code></td><td>Logout &amp; reset sesi lokal (kembali ke pairing QR)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>4. Contoh Request API</h2>
+    <p><strong>Kirim pesan personal (format <code>08...</code> otomatis diubah ke <code>628...</code>):</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/send \
+  -H "Content-Type: application/json" \
+  -d '{"to":"08123456789","text":"Halo dari WA Gateway"}'</code></pre>
+    <p><strong>Kirim pesan ke grup:</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/send \
+  -H "Content-Type: application/json" \
+  -d '{"to":"1203630xxxxxxxxx@g.us","text":"Halo grup!"}'</code></pre>
+    <p><strong>Cek status koneksi:</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" {{HOST}}/status</code></pre>
+    <p><strong>Nonaktifkan webhook:</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/webhook \
+  -H "Content-Type: application/json" \
+  -d '{"url":""}'</code></pre>
+  </div>
+
+  <div class="card">
+    <h2>5. Format Payload Webhook Masuk</h2>
+    <p>Hanya pesan teks chat pribadi &amp; grup yang diteruskan (gambar, stiker, status WA, dan newsletter diabaikan). Percobaan kirim ulang 3&times; (jeda 0s, 2s, 5s); status non-2xx dianggap gagal.</p>
+    <pre><code>{
+  "id": "3EB0...",
+  "from": "628123456789@s.whatsapp.net",
+  "chat": "1203630xxxxxxxxx@g.us",
+  "sender_name": "Budi",
+  "is_group": true,
+  "text": "Halo",
+  "timestamp": "2026-12-31T02:00:00Z"
+}</code></pre>
+    <p class="muted">Pada chat pribadi, <code>@lid</code> otomatis dipetakan ke nomor HP bila tersedia.</p>
+  </div>
+
+  <div class="card">
+    <h2>6. Environment Variables (Railway)</h2>
+    <table>
+      <thead>
+        <tr><th>Variabel</th><th>Wajib</th><th>Keterangan</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>API_KEY</code></td><td>Ya</td><td>Password Basic Auth. Server menolak start jika kosong.</td></tr>
+        <tr><td><code>DB_PATH</code></td><td>Tidak</td><td>Lokasi SQLite sesi (default <code>/data/session.db</code> jika folder <code>/data</code> ada).</td></tr>
+        <tr><td><code>PORT</code></td><td>Tidak</td><td>Port HTTP (default <code>8080</code>).</td></tr>
+        <tr><td><code>WEBHOOK_URL</code></td><td>Tidak</td><td>URL webhook awal. Bila diisi, menimpa nilai dari Web UI tiap restart.</td></tr>
+        <tr><td><code>DEVICE_NAME</code></td><td>Tidak</td><td>Nama perangkat di <em>Perangkat Tertaut</em> (default <code>Chrome (Linux)</code>).</td></tr>
+        <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, atau <code>OPERA</code>.</td></tr>
+      </tbody>
+    </table>
+    <p class="muted">Perubahan <code>DEVICE_NAME</code> / <code>DEVICE_PLATFORM</code> hanya berlaku untuk pairing baru.</p>
+  </div>
+
+  <script>
+    const origin = window.location.origin;
+    document.getElementById('host').textContent = origin;
+    document.querySelectorAll('.ex').forEach(el => {
+      el.textContent = el.textContent.replaceAll('{{HOST}}', origin);
+    });
   </script>
 </body>
 </html>
