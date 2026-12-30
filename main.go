@@ -20,7 +20,9 @@ import (
 
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -49,6 +51,8 @@ type Gateway struct {
 	mu                  sync.RWMutex
 	container           *sqlstore.Container
 	client              *whatsmeow.Client
+	deviceName          string
+	pairClient          whatsmeow.PairClientType
 	status              string
 	qrBase64            string
 	pairCode            string
@@ -72,6 +76,23 @@ type WebhookPayload struct {
 	Timestamp  string `json:"timestamp"`
 }
 
+func resolveDevicePlatform(raw string) (waCompanionReg.DeviceProps_PlatformType, whatsmeow.PairClientType, string) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "DESKTOP":
+		return waCompanionReg.DeviceProps_DESKTOP, whatsmeow.PairClientDesktop, "DESKTOP"
+	case "FIREFOX":
+		return waCompanionReg.DeviceProps_FIREFOX, whatsmeow.PairClientFirefox, "FIREFOX"
+	case "SAFARI":
+		return waCompanionReg.DeviceProps_SAFARI, whatsmeow.PairClientSafari, "SAFARI"
+	case "EDGE":
+		return waCompanionReg.DeviceProps_EDGE, whatsmeow.PairClientEdge, "EDGE"
+	case "OPERA":
+		return waCompanionReg.DeviceProps_OPERA, whatsmeow.PairClientOpera, "OPERA"
+	default:
+		return waCompanionReg.DeviceProps_CHROME, whatsmeow.PairClientChrome, "CHROME"
+	}
+}
+
 func main() {
 	apiKey := strings.TrimSpace(os.Getenv("API_KEY"))
 	if apiKey == "" {
@@ -81,6 +102,12 @@ func main() {
 	if os.Getenv("RAILWAY_ENVIRONMENT") != "" && os.Getenv("RAILWAY_VOLUME_MOUNT_PATH") == "" {
 		log.Println("PERINGATAN: RAILWAY_VOLUME_MOUNT_PATH kosong! Pastikan Railway Volume terpasang di /data agar sesi tidak hilang saat redeploy.")
 	}
+
+	deviceName := envOr("DEVICE_NAME", "Chrome (Linux)")
+	platformType, pairClient, platformLabel := resolveDevicePlatform(os.Getenv("DEVICE_PLATFORM"))
+	store.SetOSInfo(deviceName, store.GetWAVersion())
+	store.DeviceProps.PlatformType = platformType.Enum()
+	log.Printf("Identitas perangkat: %q (platform: %s)", deviceName, platformLabel)
 
 	port := envOr("PORT", "8080")
 	dbPath := envOr("DB_PATH", defaultDBPath())
@@ -106,6 +133,8 @@ func main() {
 
 	gw := &Gateway{
 		container:   container,
+		deviceName:  deviceName,
+		pairClient:  pairClient,
 		status:      "initializing",
 		webhookURL:  webhookURL,
 		webhookFile: webhookFile,
@@ -675,6 +704,8 @@ func (g *Gateway) handlePair(w http.ResponseWriter, r *http.Request) {
 
 	g.mu.RLock()
 	cli := g.client
+	devName := g.deviceName
+	pairCli := g.pairClient
 	g.mu.RUnlock()
 	if cli == nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "client belum siap"})
@@ -691,7 +722,7 @@ func (g *Gateway) handlePair(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	code, err := cli.PairPhone(r.Context(), digits, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+	code, err := cli.PairPhone(r.Context(), digits, true, pairCli, devName)
 	if err != nil {
 		g.setError(err.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
