@@ -66,6 +66,68 @@ Gunakan `X-Account-ID: <id>` (atau `?account_id=<id>`) saat memakai master key; 
 | `POST` | `/delete/me` | Hapus untuk saya (app state sync); cukup `message_id` bila di riwayat |
 | `POST` | `/logout` | Logout sesi WhatsApp akun aktif |
 
+## Webhook & Pengambilan Data
+
+Setiap akun punya pengaturan webhook sendiri: satu buffer internal dan satu URL eksternal per akun. Pesan antar akun tidak tercampur. Yang dipakai bersama hanya antrean dan worker pengirim webhook eksternal.
+
+**Data**
+- Webhook internal: maks. 50 pesan terbaru per akun, terbaru di urutan pertama
+- Webhook eksternal: dikirim via POST ke URL Anda
+- Riwayat (/messages): maks. 200 per permintaan
+
+**Penyimpanan**
+- Internal: RAM, hilang saat restart/redeploy atau saat dimatikan
+- Eksternal: tidak disimpan gateway; 3x percobaan lalu dibuang
+- Riwayat: SQLite, default 168 jam
+
+### Ambil pesan dari webhook internal
+
+```bash
+curl -H "Authorization: Bearer <account_token>" https://DOMAIN/webhook/internal
+
+# dengan master key, sebutkan akunnya
+curl -H "Authorization: Bearer <API_KEY>" -H "X-Account-ID: cs_toko" https://DOMAIN/webhook/internal
+```
+
+Respons: `account_id`, `account_jid`, `enabled`, `count`, `limit`, `items[]`.
+
+### Bentuk data (item internal = body POST eksternal)
+
+```json
+{
+  "account_id": "cs_toko",
+  "account_jid": "628111@s.whatsapp.net",
+  "id": "3EB0XXXX",
+  "from": "628222@s.whatsapp.net",
+  "chat": "628222@s.whatsapp.net",
+  "sender_name": "Budi",
+  "is_group": false,
+  "text": "Halo",
+  "timestamp": "2027-01-02T07:00:00Z"
+}
+```
+
+### Kontrol dan riwayat
+
+```bash
+# aktifkan webhook internal
+curl -X POST https://DOMAIN/webhook/internal/toggle -H "Authorization: Bearer <account_token>" -H "Content-Type: application/json" -d '{"enabled":true}'
+# kosongkan buffer
+curl -X DELETE -H "Authorization: Bearer <account_token>" https://DOMAIN/webhook/internal
+# set webhook eksternal ("" untuk mematikan)
+curl -X POST https://DOMAIN/webhook -H "Authorization: Bearer <account_token>" -H "Content-Type: application/json" -d '{"url":"https://server-anda/wa"}'
+# riwayat tersimpan
+curl -H "Authorization: Bearer <account_token>" "https://DOMAIN/messages?chat=628123456789&limit=100"
+```
+
+### Catatan
+
+- Webhook hanya memuat pesan teks masuk. Grup mengikuti filter grup akun.
+- GET /webhook/internal tidak menghapus data. Gunakan id untuk menghindari proses ganda.
+- Polling harus lebih cepat daripada masuknya 50 pesan; jika tidak, pesan lama tertimpa.
+- Endpoint eksternal sebaiknya membalas 2xx segera (batas 10 detik) lalu memproses di belakang layar. Request tidak ditandatangani, jadi pakai URL HTTPS yang sulit ditebak.
+- Tanpa X-Account-ID, master key memakai akun default.
+
 ## Roadmap
 
 Seluruh rencana perubahan disimpan rapi di folder [`roadmap/`](roadmap/):

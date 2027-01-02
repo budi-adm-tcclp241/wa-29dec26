@@ -3380,9 +3380,40 @@ const docHTML = `<!doctype html>
         <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, <code>OPERA</code>, <code>IPAD</code>, <code>ANDROID_TABLET</code>.</td></tr>
       </tbody>
     </table>
+  </div>  <div class="card">
+    <h2>5. Webhook &amp; Pengambilan Data</h2>
+    <p>Setiap akun punya pengaturan webhook sendiri: satu buffer internal dan satu URL eksternal per akun. Pesan antar akun tidak tercampur. Yang dipakai bersama hanya antrean dan worker pengirim webhook eksternal.</p>
+    <ul><li>Webhook internal: maks. 50 pesan terbaru per akun, terbaru di urutan pertama</li><li>Webhook eksternal: dikirim via POST ke URL Anda</li><li>Riwayat (/messages): maks. 200 per permintaan</li><li>Internal: RAM, hilang saat restart/redeploy atau saat dimatikan</li><li>Eksternal: tidak disimpan gateway; 3x percobaan lalu dibuang</li><li>Riwayat: SQLite, default 168 jam</li></ul>
+    <p><strong>Ambil pesan webhook internal:</strong></p>
+    <pre><code class="ex">curl -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; {{HOST}}/webhook/internal
+
+# dengan master key, sebutkan akunnya
+curl -H &quot;Authorization: Bearer &lt;API_KEY&gt;&quot; -H &quot;X-Account-ID: cs_toko&quot; {{HOST}}/webhook/internal</code></pre>
+    <p><strong>Bentuk data:</strong></p>
+    <pre><code>{
+  &quot;account_id&quot;: &quot;cs_toko&quot;,
+  &quot;account_jid&quot;: &quot;628111@s.whatsapp.net&quot;,
+  &quot;id&quot;: &quot;3EB0XXXX&quot;,
+  &quot;from&quot;: &quot;628222@s.whatsapp.net&quot;,
+  &quot;chat&quot;: &quot;628222@s.whatsapp.net&quot;,
+  &quot;sender_name&quot;: &quot;Budi&quot;,
+  &quot;is_group&quot;: false,
+  &quot;text&quot;: &quot;Halo&quot;,
+  &quot;timestamp&quot;: &quot;2027-01-02T07:00:00Z&quot;
+}</code></pre>
+    <p><strong>Kontrol dan riwayat:</strong></p>
+    <pre><code class="ex"># aktifkan webhook internal
+curl -X POST {{HOST}}/webhook/internal/toggle -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; -H &quot;Content-Type: application/json&quot; -d &#x27;{&quot;enabled&quot;:true}&#x27;
+# kosongkan buffer
+curl -X DELETE -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; {{HOST}}/webhook/internal
+# set webhook eksternal (&quot;&quot; untuk mematikan)
+curl -X POST {{HOST}}/webhook -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; -H &quot;Content-Type: application/json&quot; -d &#x27;{&quot;url&quot;:&quot;https://server-anda/wa&quot;}&#x27;
+# riwayat tersimpan
+curl -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; &quot;{{HOST}}/messages?chat=628123456789&amp;limit=100&quot;</code></pre>
+    <ul><li>Webhook hanya memuat pesan teks masuk. Grup mengikuti filter grup akun.</li><li>GET /webhook/internal tidak menghapus data. Gunakan id untuk menghindari proses ganda.</li><li>Polling harus lebih cepat daripada masuknya 50 pesan; jika tidak, pesan lama tertimpa.</li><li>Endpoint eksternal sebaiknya membalas 2xx segera (batas 10 detik) lalu memproses di belakang layar. Request tidak ditandatangani, jadi pakai URL HTTPS yang sulit ditebak.</li><li>Tanpa X-Account-ID, master key memakai akun default.</li></ul>
   </div>
 
-  <script>
+    <script>
     const origin = window.location.origin;
     document.getElementById('host').textContent = origin;
     document.querySelectorAll('.ex').forEach(el => {
