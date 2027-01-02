@@ -61,7 +61,7 @@ Gunakan `X-Account-ID: <id>` (atau `?account_id=<id>`) saat memakai master key; 
 | `GET/POST` | `/settings/groups` | Baca / atur filter grup (`all` / `allowlist` / `none`) |
 | `GET` | `/groups` | Daftar grup WA akun aktif |
 | `GET` | `/messages` | Riwayat teks 7×24 jam akun aktif (`?chat=...&limit=50`) |
-| `POST` | `/send` | Kirim teks / reply (cukup `reply_to` + `text` bila ada di riwayat 7×24 jam) |
+| `POST` | `/send` | Kirim teks; opsional `reply_to` (reply otomatis jika ditemukan di riwayat 7×24 jam; bila tidak ditemukan dikirim sebagai pesan biasa dengan `"replied": false`) |
 | `POST` | `/delete/everyone` | Hapus untuk semua orang (revoke); cukup `message_id` bila di riwayat |
 | `POST` | `/delete/me` | Hapus untuk saya (app state sync); cukup `message_id` bila di riwayat |
 | `POST` | `/logout` | Logout sesi WhatsApp akun aktif |
