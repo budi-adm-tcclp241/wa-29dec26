@@ -20,8 +20,10 @@ import (
 
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
@@ -195,6 +197,8 @@ func main() {
 	mux.HandleFunc("/webhook/internal/toggle", gw.handleInternalWebhookToggle)
 	mux.HandleFunc("/groups", gw.handleGroups)
 	mux.HandleFunc("/send", gw.handleSend)
+	mux.HandleFunc("/delete/everyone", gw.handleDeleteEveryone)
+	mux.HandleFunc("/delete/me", gw.handleDeleteMe)
 	mux.HandleFunc("/logout", gw.handleLogout)
 
 	srv := &http.Server{
@@ -949,8 +953,11 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req struct {
-		To   string `json:"to"`
-		Text string `json:"text"`
+		To          string `json:"to"`
+		Text        string `json:"text"`
+		ReplyTo     string `json:"reply_to"`
+		ReplySender string `json:"reply_sender"`
+		ReplyText   string `json:"reply_text"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
@@ -974,9 +981,40 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := cli.SendMessage(r.Context(), jid, &waE2E.Message{
-		Conversation: proto.String(req.Text),
-	})
+	var msg *waE2E.Message
+	replyID := strings.TrimSpace(req.ReplyTo)
+	if replyID != "" {
+		ctxInfo := &waE2E.ContextInfo{
+			StanzaID: proto.String(replyID),
+		}
+		if rawSender := strings.TrimSpace(req.ReplySender); rawSender != "" {
+			senderJID, err := parseTargetJID(rawSender)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reply_sender tidak valid: " + err.Error()})
+				return
+			}
+			ctxInfo.Participant = proto.String(senderJID.ToNonAD().String())
+		} else if jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer {
+			ctxInfo.Participant = proto.String(jid.ToNonAD().String())
+		}
+		if req.ReplyText != "" {
+			ctxInfo.QuotedMessage = &waE2E.Message{
+				Conversation: proto.String(req.ReplyText),
+			}
+		}
+		msg = &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String(req.Text),
+				ContextInfo: ctxInfo,
+			},
+		}
+	} else {
+		msg = &waE2E.Message{
+			Conversation: proto.String(req.Text),
+		}
+	}
+
+	resp, err := cli.SendMessage(r.Context(), jid, msg)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -986,6 +1024,144 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 		"id":        resp.ID,
 		"to":        jid.String(),
 		"timestamp": resp.Timestamp.UTC().Format(time.RFC3339),
+	})
+}
+
+func (g *Gateway) handleDeleteEveryone(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	var req struct {
+		To        string `json:"to"`
+		MessageID string `json:"message_id"`
+		Sender    string `json:"sender"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
+		return
+	}
+	msgID := strings.TrimSpace(req.MessageID)
+	if msgID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message_id tidak boleh kosong"})
+		return
+	}
+	chatJID, err := parseTargetJID(req.To)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	senderJID := types.EmptyJID
+	if rawSender := strings.TrimSpace(req.Sender); rawSender != "" {
+		senderJID, err = parseTargetJID(rawSender)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sender tidak valid: " + err.Error()})
+			return
+		}
+	}
+
+	g.mu.RLock()
+	cli := g.client
+	g.mu.RUnlock()
+	if cli == nil || !cli.IsLoggedIn() || cli.Store.ID == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "WA belum terhubung"})
+		return
+	}
+
+	resp, err := cli.SendMessage(r.Context(), chatJID, cli.BuildRevoke(chatJID, senderJID, msgID))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":                true,
+		"mode":              "everyone",
+		"id":                resp.ID,
+		"target_message_id": msgID,
+		"to":                chatJID.String(),
+		"timestamp":         resp.Timestamp.UTC().Format(time.RFC3339),
+	})
+}
+
+func (g *Gateway) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	var req struct {
+		To        string `json:"to"`
+		MessageID string `json:"message_id"`
+		FromMe    bool   `json:"from_me"`
+		Sender    string `json:"sender"`
+		Timestamp int64  `json:"timestamp"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
+		return
+	}
+	msgID := strings.TrimSpace(req.MessageID)
+	if msgID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message_id tidak boleh kosong"})
+		return
+	}
+	chatJID, err := parseTargetJID(req.To)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	fromMeStr := "0"
+	participant := "0"
+	if req.FromMe {
+		fromMeStr = "1"
+	} else if chatJID.Server == types.GroupServer {
+		if rawSender := strings.TrimSpace(req.Sender); rawSender != "" {
+			senderJID, err := parseTargetJID(rawSender)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sender tidak valid: " + err.Error()})
+				return
+			}
+			participant = senderJID.ToNonAD().String()
+		}
+	}
+	ts := req.Timestamp
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+
+	g.mu.RLock()
+	cli := g.client
+	g.mu.RUnlock()
+	if cli == nil || !cli.IsLoggedIn() || cli.Store.ID == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "WA belum terhubung"})
+		return
+	}
+
+	patch := appstate.PatchInfo{
+		Timestamp: time.Now(),
+		Type:      appstate.WAPatchRegularHigh,
+		Mutations: []appstate.MutationInfo{{
+			Index:   []string{appstate.IndexDeleteMessageForMe, chatJID.ToNonAD().String(), msgID, fromMeStr, participant},
+			Version: 3,
+			Value: &waSyncAction.SyncActionValue{
+				DeleteMessageForMeAction: &waSyncAction.DeleteMessageForMeAction{
+					DeleteMedia:      proto.Bool(false),
+					MessageTimestamp: proto.Int64(ts),
+				},
+			},
+		}},
+	}
+	if err := cli.SendAppState(r.Context(), patch); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":                true,
+		"mode":              "me",
+		"target_message_id": msgID,
+		"to":                chatJID.String(),
+		"from_me":           req.FromMe,
 	})
 }
 
@@ -1153,10 +1329,32 @@ const indexHTML = `<!doctype html>
     <h2>Kirim Pesan Teks (Personal / Grup)</h2>
     <input id="to" placeholder="08123456789 atau 1203630xxxx@g.us" />
     <textarea id="text" placeholder="Tulis pesan teks..."></textarea>
+    <details style="margin-top:8px;">
+      <summary class="muted" style="cursor:pointer;margin-top:0;">Opsi Reply (opsional)</summary>
+      <input id="replyTo" placeholder="ID pesan yang dibalas (reply_to)" />
+      <input id="replySender" placeholder="JID/nomor pengirim asli (wajib di grup utk pesan org lain)" />
+      <input id="replyText" placeholder="Cuplikan teks yang dibalas (opsional)" />
+    </details>
     <button onclick="sendMsg()">Kirim Pesan</button>
     <button class="sec" onclick="loadGroups()">Muat Daftar Grup</button>
     <div id="sendMsgRes" class="msg"></div>
     <div id="groupsList"></div>
+  </div>
+
+  <div class="card">
+    <h2>Hapus Pesan</h2>
+    <input id="delTo" placeholder="Chat tujuan: 08123456789 atau 1203630xxxx@g.us" />
+    <input id="delMsgId" placeholder="ID pesan (message_id)" />
+    <input id="delSender" placeholder="Pengirim asli (opsional, untuk grup pesan orang lain)" />
+    <label class="muted" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer;">
+      <input id="delFromMe" type="checkbox" checked style="width:auto;margin:0;" />
+      Pesan milik saya sendiri (<code>from_me</code>, khusus Hapus untuk Saya)
+    </label>
+    <div class="btn-row">
+      <button class="sec" onclick="deleteMsg('me')">Hapus untuk Saya</button>
+      <button class="danger" onclick="deleteMsg('everyone')">Hapus untuk Semua</button>
+    </div>
+    <div id="delMsgRes" class="msg"></div>
   </div>
 
   <script>
@@ -1384,13 +1582,20 @@ const indexHTML = `<!doctype html>
     async function sendMsg() {
       const to = document.getElementById('to').value.trim();
       const text = document.getElementById('text').value;
+      const reply_to = document.getElementById('replyTo').value.trim();
+      const reply_sender = document.getElementById('replySender').value.trim();
+      const reply_text = document.getElementById('replyText').value;
       const out = document.getElementById('sendMsgRes');
       out.className = 'msg';
       out.textContent = 'Mengirim...';
+      const payload = { to, text };
+      if (reply_to) payload.reply_to = reply_to;
+      if (reply_sender) payload.reply_sender = reply_sender;
+      if (reply_text) payload.reply_text = reply_text;
       const res = await fetch('/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ to, text })
+        body: JSON.stringify(payload)
       });
       const d = await res.json();
       if (!res.ok) {
@@ -1401,6 +1606,40 @@ const indexHTML = `<!doctype html>
       out.className = 'msg oktxt';
       out.textContent = 'Terkirim ke ' + d.to + ' (ID: ' + d.id + ')';
       document.getElementById('text').value = '';
+    }
+
+    async function deleteMsg(mode) {
+      const to = document.getElementById('delTo').value.trim();
+      const message_id = document.getElementById('delMsgId').value.trim();
+      const sender = document.getElementById('delSender').value.trim();
+      const from_me = document.getElementById('delFromMe').checked;
+      const out = document.getElementById('delMsgRes');
+      out.className = 'msg';
+      out.textContent = 'Memproses...';
+      const endpoint = mode === 'everyone' ? '/delete/everyone' : '/delete/me';
+      const payload = mode === 'everyone'
+        ? { to, message_id, sender }
+        : { to, message_id, from_me, sender };
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const d = await res.json();
+        if (!res.ok) {
+          out.className = 'msg err';
+          out.textContent = d.error || 'Gagal menghapus pesan';
+          return;
+        }
+        out.className = 'msg oktxt';
+        out.textContent = mode === 'everyone'
+          ? 'Berhasil hapus untuk semua orang (target: ' + d.target_message_id + ')'
+          : 'Berhasil hapus untuk saya (target: ' + d.target_message_id + ')';
+      } catch (e) {
+        out.className = 'msg err';
+        out.textContent = 'Gagal terhubung ke server.';
+      }
     }
 
     async function loadGroups() {
@@ -1520,7 +1759,9 @@ const docHTML = `<!doctype html>
         <tr><td><code>DELETE</code></td><td><code>/webhook/internal</code></td><td>Kosongkan buffer webhook internal</td></tr>
         <tr><td><code>POST</code></td><td><code>/webhook/internal/toggle</code></td><td>Switch ON/OFF webhook internal: <code>{"enabled":true}</code> atau <code>{"enabled":false}</code></td></tr>
         <tr><td><code>GET</code></td><td><code>/groups</code></td><td>Daftar grup WA yang diikuti (<code>name</code> dan <code>jid</code>)</td></tr>
-        <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim pesan teks ke nomor personal atau grup</td></tr>
+        <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim pesan teks (opsional <code>reply_to</code>, <code>reply_sender</code>, <code>reply_text</code> untuk reply)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/delete/everyone</code></td><td>Hapus pesan untuk semua orang (revoke)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/delete/me</code></td><td>Hapus pesan untuk saya sendiri (app state sync)</td></tr>
         <tr><td><code>POST</code></td><td><code>/logout</code></td><td>Logout &amp; reset sesi lokal (kembali ke pairing QR)</td></tr>
       </tbody>
     </table>
@@ -1546,6 +1787,18 @@ const docHTML = `<!doctype html>
     <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/webhook/internal/toggle \
   -H "Content-Type: application/json" \
   -d '{"enabled":true}'</code></pre>
+    <p><strong>Reply pesan teks:</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/send \
+  -H "Content-Type: application/json" \
+  -d '{"to":"08123456789","text":"Siap, lanjut!","reply_to":"3EB0...","reply_text":"Halo"}'</code></pre>
+    <p><strong>Hapus untuk semua orang (revoke):</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/delete/everyone \
+  -H "Content-Type: application/json" \
+  -d '{"to":"08123456789","message_id":"3EB0..."}'</code></pre>
+    <p><strong>Hapus untuk saya:</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/delete/me \
+  -H "Content-Type: application/json" \
+  -d '{"to":"08123456789","message_id":"3EB0...","from_me":true}'</code></pre>
     <p><strong>Lihat pesan di webhook internal:</strong></p>
     <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" {{HOST}}/webhook/internal</code></pre>
   </div>
