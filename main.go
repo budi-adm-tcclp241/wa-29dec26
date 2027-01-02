@@ -670,7 +670,6 @@ CREATE TABLE IF NOT EXISTS messages (
 	PRIMARY KEY (account_id, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
-CREATE INDEX IF NOT EXISTS idx_messages_acct_chat_ts ON messages(account_id, chat, ts);
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -693,8 +692,14 @@ CREATE INDEX IF NOT EXISTS idx_messages_acct_chat_ts ON messages(account_id, cha
 		rows.Close()
 	}
 	if !hasAcctCol {
-		_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default'`)
-		_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_acct_chat_ts ON messages(account_id, chat, ts)`)
+		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default'`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrasi kolom account_id gagal: %w", err)
+		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_acct_chat_ts ON messages(account_id, chat, ts)`); err != nil {
+		_ = db.Close()
+		return nil, err
 	}
 	return db, nil
 }
