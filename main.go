@@ -1082,38 +1082,44 @@ func (s *AccountSession) currentJID() string {
 }
 
 func (s *AccountSession) initClient(ctx context.Context) error {
+	return s.initClientMode(ctx, false)
+}
+
+func (s *AccountSession) initClientMode(ctx context.Context, fresh bool) error {
 	s.initMu.Lock()
 	defer s.initMu.Unlock()
 
 	var dev *store.Device
 	var err error
-	s.mu.RLock()
-	jidStr := s.jidStr
-	s.mu.RUnlock()
-
-	if jidStr != "" {
-		if parsed, perr := types.ParseJID(jidStr); perr == nil {
-			dev, err = s.mgr.container.GetDevice(ctx, parsed)
+	if !fresh {
+		s.mu.RLock()
+		jidStr := s.jidStr
+		s.mu.RUnlock()
+		if jidStr != "" {
+			if parsed, perr := types.ParseJID(jidStr); perr == nil {
+				dev, err = s.mgr.container.GetDevice(ctx, parsed)
+				if err != nil {
+					return err
+				}
+			}
 		}
 	}
+	// Always allocate a clean NewDevice when fresh=true or no matching JID exists.
+	// NEVER call GetFirstDevice() here because in multi-account mode that can grab another account's session!
 	if dev == nil {
-		if s.id == "default" && jidStr == "" {
-			dev, err = s.mgr.container.GetFirstDevice(ctx)
-		} else {
-			dev = s.mgr.container.NewDevice()
-		}
-	}
-	if err != nil {
-		return err
+		dev = s.mgr.container.NewDevice()
 	}
 
 	cliLog := waLog.Stdout("WA:"+s.id, "WARN", true)
 	cli := whatsmeow.NewClient(dev, cliLog)
 	cli.InitialAutoReconnect = true
 	cli.ManualHistorySyncDownload = true
-	cli.AddEventHandler(s.handleEvent)
+	cli.AddEventHandler(func(raw interface{}) {
+		s.handleEventForClient(cli, raw)
+	})
 
 	s.mu.Lock()
+	old := s.client
 	s.client = cli
 	s.qrBase64 = ""
 	s.pairCode = ""
@@ -1122,8 +1128,15 @@ func (s *AccountSession) initClient(ctx context.Context) error {
 	s.downSince = time.Time{}
 	if cli.Store.ID != nil {
 		s.jidStr = cli.Store.ID.ToNonAD().String()
+	} else {
+		s.jidStr = ""
 	}
 	s.mu.Unlock()
+
+	if old != nil && old != cli {
+		old.RemoveEventHandlers()
+		old.Disconnect()
+	}
 
 	if cli.Store.ID == nil {
 		s.startQRFlow(cli)
@@ -1232,6 +1245,12 @@ func (s *AccountSession) startQRFlow(cli *whatsmeow.Client) {
 	s.setStatus("awaiting_pair")
 	go func() {
 		for evt := range qrChan {
+			s.mu.RLock()
+			stillCurrent := s.client == cli
+			s.mu.RUnlock()
+			if !stillCurrent {
+				return
+			}
 			switch evt.Event {
 			case "code":
 				png, err := qrcode.Encode(evt.Code, qrcode.Medium, 256)
@@ -1302,6 +1321,16 @@ func (s *AccountSession) pushInternalWebhook(payload WebhookPayload) {
 		return
 	}
 	s.internalWebhookBuf = append(s.internalWebhookBuf, payload)
+}
+
+func (s *AccountSession) handleEventForClient(cli *whatsmeow.Client, raw interface{}) {
+	s.mu.RLock()
+	current := s.client == cli
+	s.mu.RUnlock()
+	if !current {
+		return
+	}
+	s.handleEvent(raw)
 }
 
 func (s *AccountSession) handleEvent(raw interface{}) {
@@ -1663,10 +1692,14 @@ func (m *Manager) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		tokHash := sess.tokenHash
 		sess.mu.RUnlock()
 		if cli != nil {
+			cli.RemoveEventHandlers()
 			if cli.IsLoggedIn() {
 				_ = cli.Logout(r.Context())
 			}
 			cli.Disconnect()
+			if cli.Store != nil && cli.Store.ID != nil {
+				_ = cli.Store.Delete(r.Context())
+			}
 		}
 		m.mu.Lock()
 		delete(m.sessions, id)
@@ -2399,36 +2432,88 @@ func (m *Manager) handleLogout(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
 		return
 	}
-	s, err := m.resolveSession(r)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+	var req struct {
+		AccountID string `json:"account_id"`
+	}
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	info := getAuth(r)
+	var s *AccountSession
+	if !info.IsMaster {
+		s = m.getSession(info.AccountID)
+	} else {
+		targetID := strings.TrimSpace(req.AccountID)
+		if targetID == "" {
+			targetID = strings.TrimSpace(info.AccountID)
+		}
+		if targetID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "wajib sertakan account_id (header X-Account-ID atau body {"account_id":"..."}) agar tidak salah logout akun lain"})
+			return
+		}
+		if req.AccountID != "" && info.AccountID != "" && strings.TrimSpace(req.AccountID) != info.AccountID {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "account_id di body tidak cocok dengan header X-Account-ID"})
+			return
+		}
+		s = m.getSession(targetID)
+	}
+	if s == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "akun tidak ditemukan"})
 		return
 	}
-	s.mu.RLock()
-	cli := s.client
-	s.mu.RUnlock()
-	if cli != nil {
-		if cli.IsLoggedIn() {
-			if err := cli.Logout(r.Context()); err != nil {
+
+	s.mu.Lock()
+	oldCli := s.client
+	s.client = nil
+	s.jidStr = ""
+	s.qrBase64 = ""
+	s.pairCode = ""
+	s.lastError = ""
+	s.permanentDisconnect = false
+	s.downSince = time.Time{}
+	s.status = "awaiting_pair"
+	s.mu.Unlock()
+
+	if oldCli != nil {
+		oldCli.RemoveEventHandlers()
+		if oldCli.IsLoggedIn() {
+			if err := oldCli.Logout(r.Context()); err != nil {
 				log.Printf("[%s] logout remote gagal: %v", s.id, err)
 			}
 		}
-		if cli.Store != nil {
-			_ = cli.Store.Delete(r.Context())
+		oldCli.Disconnect()
+		if oldCli.Store != nil && oldCli.Store.ID != nil {
+			if err := oldCli.Store.Delete(r.Context()); err != nil {
+				log.Printf("[%s] gagal hapus store sesi lama: %v", s.id, err)
+			}
 		}
-		cli.Disconnect()
 	}
-	s.mu.Lock()
-	s.jidStr = ""
-	s.mu.Unlock()
 	s.persist()
-	if err := s.initClient(m.appCtx); err != nil {
+
+	// Always spin up a brand-new device for this account so QR appears immediately
+	if err := s.initClientMode(m.appCtx, true); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// Wait briefly (up to 3s) for first QR frame so response/UI shows QR immediately
+	for i := 0; i < 15; i++ {
+		s.mu.RLock()
+		hasQR := s.qrBase64 != ""
+		s.mu.RUnlock()
+		if hasQR {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	s.mu.RLock()
+	qr := s.qrBase64
+	s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":         true,
 		"account_id": s.id,
+		"status":     "awaiting_pair",
+		"qr_ready":   qr != "",
 	})
 }
 
@@ -3066,9 +3151,26 @@ const indexHTML = `<!doctype html>
     }
 
     async function doLogout() {
-      if (!confirm('Logout sesi WhatsApp untuk akun ' + currentAcct + '?')) return;
-      const res = await apiFetch('/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      if (res.ok) { refresh(); loadAccounts(); }
+      const target = currentAcct;
+      if (!confirm('Logout sesi WhatsApp untuk akun "' + target + '"?')) return;
+      document.getElementById('topErr').textContent = '';
+      document.getElementById('qrBox').textContent = 'Menyiapkan QR code baru untuk ' + target + '...';
+      const res = await apiFetch('/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account_id: target })
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        document.getElementById('topErr').textContent = d.error || 'Gagal logout';
+        return;
+      }
+      await loadAccounts();
+      await refresh();
+      if (!d.qr_ready) {
+        setTimeout(() => { if (currentAcct === target) refresh(); }, 1000);
+        setTimeout(() => { if (currentAcct === target) refresh(); }, 2500);
+      }
     }
 
     initAuth();
