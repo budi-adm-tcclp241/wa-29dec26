@@ -2128,11 +2128,9 @@ func (m *Manager) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var req struct {
-		To          string `json:"to"`
-		Text        string `json:"text"`
-		ReplyTo     string `json:"reply_to"`
-		ReplySender string `json:"reply_sender"`
-		ReplyText   string `json:"reply_text"`
+		To      string `json:"to"`
+		Text    string `json:"text"`
+		ReplyTo string `json:"reply_to"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
@@ -2143,20 +2141,21 @@ func (m *Manager) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	replyID := strings.TrimSpace(req.ReplyTo)
-	replySender := strings.TrimSpace(req.ReplySender)
-	replyText := req.ReplyText
 	toRaw := strings.TrimSpace(req.To)
+	var (
+		savedReply StoredMessage
+		replied    bool
+	)
 	if replyID != "" {
 		if saved, ok := m.getMessage(s.id, replyID); ok {
+			savedReply = saved
+			replied = true
 			if toRaw == "" {
 				toRaw = saved.Chat
 			}
-			if replySender == "" {
-				replySender = saved.Sender
-			}
-			if replyText == "" {
-				replyText = saved.Text
-			}
+		} else if toRaw == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tujuan kosong dan reply_to tidak ditemukan di riwayat 7x24 jam"})
+			return
 		}
 	}
 	jid, err := parseTargetJID(toRaw)
@@ -2172,20 +2171,15 @@ func (m *Manager) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var msg *waE2E.Message
-	if replyID != "" {
-		ctxInfo := &waE2E.ContextInfo{StanzaID: proto.String(replyID)}
-		if replySender != "" {
-			senderJID, err := parseTargetJID(replySender)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reply_sender tidak valid: " + err.Error()})
-				return
-			}
-			ctxInfo.Participant = proto.String(senderJID.ToNonAD().String())
+	if replied {
+		ctxInfo := &waE2E.ContextInfo{
+			StanzaID:      proto.String(savedReply.ID),
+			QuotedMessage: &waE2E.Message{Conversation: proto.String(savedReply.Text)},
+		}
+		if savedReply.Sender != "" {
+			ctxInfo.Participant = proto.String(savedReply.Sender)
 		} else if jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer {
 			ctxInfo.Participant = proto.String(jid.ToNonAD().String())
-		}
-		if replyText != "" {
-			ctxInfo.QuotedMessage = &waE2E.Message{Conversation: proto.String(replyText)}
 		}
 		msg = &waE2E.Message{
 			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
@@ -2194,6 +2188,7 @@ func (m *Manager) handleSend(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	} else {
+		// Tanpa reply_to atau tidak ditemukan di riwayat: kirim sebagai pesan teks biasa
 		msg = &waE2E.Message{Conversation: proto.String(req.Text)}
 	}
 	resp, err := cli.SendMessage(r.Context(), jid, msg)
@@ -2218,6 +2213,7 @@ func (m *Manager) handleSend(w http.ResponseWriter, r *http.Request) {
 		"account_jid": selfJID,
 		"id":          resp.ID,
 		"to":          jid.String(),
+		"replied":     replied,
 		"timestamp":   resp.Timestamp.UTC().Format(time.RFC3339),
 	})
 }
@@ -2618,12 +2614,7 @@ const indexHTML = `<!doctype html>
       <h2>Kirim Pesan Teks (Personal / Grup)</h2>
       <input id="to" placeholder="08123456789 atau 1203630xxxx@g.us (opsional jika reply_to diisi)" />
       <textarea id="text" placeholder="Tulis pesan teks..."></textarea>
-      <details style="margin-top:8px;">
-        <summary class="muted" style="cursor:pointer;margin-top:0;">Opsi Reply (opsional)</summary>
-        <input id="replyTo" placeholder="ID pesan yang dibalas (reply_to)" />
-        <input id="replySender" placeholder="JID/nomor pengirim asli (otomatis jika ada di riwayat 7x24j)" />
-        <input id="replyText" placeholder="Cuplikan teks (otomatis jika ada di riwayat 7x24j)" />
-      </details>
+      <input id="replyTo" placeholder="ID pesan yang dibalas (reply_to, opsional — bila tidak ada di riwayat 7x24j dikirim sebagai pesan biasa)" />
       <button onclick="sendMsg()">Kirim Pesan</button>
       <button class="sec" onclick="loadGroups()">Muat Daftar Grup</button>
       <div id="sendMsgRes" class="msg"></div>
@@ -3029,19 +3020,16 @@ const indexHTML = `<!doctype html>
       const to = document.getElementById('to').value.trim();
       const text = document.getElementById('text').value;
       const reply_to = document.getElementById('replyTo').value.trim();
-      const reply_sender = document.getElementById('replySender').value.trim();
-      const reply_text = document.getElementById('replyText').value;
       const out = document.getElementById('sendMsgRes');
       out.className = 'msg'; out.textContent = 'Mengirim...';
       const payload = { to, text };
       if (reply_to) payload.reply_to = reply_to;
-      if (reply_sender) payload.reply_sender = reply_sender;
-      if (reply_text) payload.reply_text = reply_text;
       const res = await apiFetch('/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       const d = await res.json();
       if (!res.ok) { out.className = 'msg err'; out.textContent = d.error || 'Gagal kirim'; return; }
       out.className = 'msg oktxt';
-      out.textContent = 'Terkirim ke ' + d.to + ' (ID: ' + d.id + ')';
+      const info = reply_to ? (d.replied ? ' [reply]' : ' [pesan biasa — reply_to tidak ditemukan]') : '';
+      out.textContent = 'Terkirim ke ' + d.to + info + ' (ID: ' + d.id + ')';
       document.getElementById('text').value = '';
     }
 
@@ -3157,7 +3145,7 @@ const docHTML = `<!doctype html>
         <tr><td><code>GET/POST</code></td><td><code>/settings/groups</code></td><td>Filter grup yang didengar (<code>all</code> / <code>allowlist</code> / <code>none</code>)</td></tr>
         <tr><td><code>GET</code></td><td><code>/groups</code></td><td>Daftar grup WA yang diikuti akun aktif</td></tr>
         <tr><td><code>GET</code></td><td><code>/messages</code></td><td>Riwayat teks 7&times;24 jam (query: <code>chat</code>, <code>limit</code> maks 200)</td></tr>
-        <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim pesan teks; untuk reply cukup <code>reply_to</code> + <code>text</code></td></tr>
+        <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim teks; opsional <code>reply_to</code> (otomatis reply jika ID ada di riwayat 7&times;24 jam, jika tidak ditemukan dikirim sebagai pesan biasa dengan <code>"replied":false</code>)</td></tr>
         <tr><td><code>POST</code></td><td><code>/delete/everyone</code></td><td>Hapus untuk semua orang (revoke); cukup <code>message_id</code> bila di riwayat</td></tr>
         <tr><td><code>POST</code></td><td><code>/delete/me</code></td><td>Hapus untuk saya (app state sync); cukup <code>message_id</code> bila di riwayat</td></tr>
         <tr><td><code>POST</code></td><td><code>/logout</code></td><td>Logout sesi WhatsApp akun aktif</td></tr>
