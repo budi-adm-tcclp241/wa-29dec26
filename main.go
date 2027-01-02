@@ -1837,6 +1837,16 @@ const docHTML = `<!doctype html>
     <p class="muted">Perubahan <code>DEVICE_NAME</code> / <code>DEVICE_PLATFORM</code> hanya berlaku untuk pairing baru.</p>
   </div>
 
+  <div class="card">
+    <h2>7. Rencana Mendatang (Belum Dieksekusi)</h2>
+    <p>Untuk persiapan migrasi ke <strong>multiple persistent logins</strong> (multi-akun), rencananya setiap request API dan payload webhook akan diberi penanda akun eksplisit. Detail lengkap tersedia di <code>ROADMAP.md</code> pada repo.</p>
+    <ul>
+      <li><code>MASTER_API_KEY</code> untuk manajemen akun (<code>/accounts</code>) dan <code>account_token</code> unik per akun (<code>Authorization: Bearer &lt;token&gt;</code>) atau header <code>X-Account-ID</code>.</li>
+      <li>Penambahan <code>account_id</code> dan <code>account_jid</code> pada setiap respons API dan payload webhook.</li>
+      <li>Arsitektur multi-session memakai satu SQLite container (<code>container.GetAllDevices()</code>) dengan isolasi reconnect, watchdog, dan buffer webhook per akun.</li>
+    </ul>
+  </div>
+
   <script>
     const origin = window.location.origin;
     document.getElementById('host').textContent = origin;
