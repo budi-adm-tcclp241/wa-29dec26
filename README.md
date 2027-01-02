@@ -4,7 +4,8 @@ WA gateway ringan (*seamless slim*) satu akun berbasis Go + `whatsmeow`:
 - **Web UI simpel** + dokumentasi bawaan di **`/doc`**, dengan proteksi **Basic Auth (`API_KEY`)**
 - **Tautkan perangkat** via **QR Code** atau **Pairing Code nomor HP** (mendukung format `08...` maupun `628...`)
 - **Nama & icon perangkat kustom** lewat env `DEVICE_NAME` dan `DEVICE_PLATFORM`
-- **Sesi awet** disimpan di SQLite (khusus kredensial & kunci sesi, **tanpa menyimpan riwayat pesan**)
+- **Sesi awet** disimpan di SQLite (`/data/session.db`) terpisah dari riwayat pesan
+- **Riwayat teks 7×24 jam** di SQLite terpisah (`/data/messages.db`, default `HISTORY_TTL_HOURS=168`, auto-hapus tiap 1 jam) sehingga **reply** dan **hapus pesan** cukup mengirim ID pesan saja tanpa perlu repot mengisi pengirim/cuplikan teks
 - **Auto-reconnect & watchdog** + deteksi putus permanen agar status selalu akurat
 - **Teks saja** — kirim pesan personal/grup, **reply (quote)**, **hapus untuk semua orang (revoke)**, dan **hapus untuk saya**
 - **Webhook eksternal & internal** — worker eksternal *lazy* (aktif hanya saat URL diisi), serta **Webhook Internal (Default)** dengan switch **ON/OFF** dan buffer RAM maks 50 pesan (default **OFF** untuk hemat RAM)
@@ -14,10 +15,11 @@ WA gateway ringan (*seamless slim*) satu akun berbasis Go + `whatsmeow`:
 1. Buka [Railway](https://railway.app) → **New Project** → **Deploy from GitHub repo** → pilih `diarmacpro/wa-29dec26`.
 2. **Wajib** tambahkan **Volume** di service tersebut:
    - **Mount Path:** `/data`
-   - Agar sesi login tersimpan di `/data/session.db` dan tidak hilang saat redeploy.
+   - Menyimpan `/data/session.db` (sesi login) dan `/data/messages.db` (riwayat teks 7×24 jam) agar tidak hilang saat redeploy.
 3. **Wajib** tambahkan Environment Variable:
    - `API_KEY` — kunci akses untuk Basic Auth semua endpoint & Web UI (username bebas, password = `API_KEY`). Server menolak start bila kosong.
 4. *(Opsional)* Environment Variable tambahan:
+   - `HISTORY_TTL_HOURS` — lama simpan riwayat teks di `messages.db` dalam jam (default: `168` = 7×24 jam; isi `0` untuk menonaktifkan).
    - `WEBHOOK_URL` — URL tujuan untuk menerima pesan teks masuk. **Catatan:** bila env ini diisi, nilainya menimpa URL yang disimpan lewat Web UI setiap kali server restart.
    - `WEBHOOK_INTERNAL` — `true`/`false` untuk status awal webhook internal (default `false`; bila diisi, menimpa posisi switch Web UI tiap restart).
    - `DEVICE_NAME` — nama perangkat yang tampil di *Perangkat Tertaut* WhatsApp (default: `Chrome (Linux)`).
@@ -35,16 +37,17 @@ Semua route menggunakan **HTTP Basic Auth** (username bebas, password = `API_KEY
 | :--- | :--- | :--- |
 | `GET` | `/` | Web UI (status, QR / pairing code, webhook eksternal & internal, kirim/reply pesan, hapus pesan, daftar grup) |
 | `GET` | `/doc` | Dokumentasi lengkap pengguna, API, dan ringkasan roadmap |
-| `GET` | `/status` | Status koneksi, JID akun, QR base64, pairing code, status webhook eksternal & internal |
+| `GET` | `/status` | Status koneksi, JID akun, QR base64, pairing code, status webhook, dan `history_ttl_hours` |
 | `POST` | `/pair` | Minta pairing code: `{"phone": "08123456789"}` atau `628123456789` |
 | `POST` | `/webhook` | Set / nonaktifkan webhook eksternal: `{"url": "https://example.com/hook"}` atau `{"url": ""}` |
 | `GET` | `/webhook/internal` | Ambil status & isi buffer webhook internal (maks 50 pesan teks terbaru di RAM) |
 | `DELETE` | `/webhook/internal` | Kosongkan buffer webhook internal |
 | `POST` | `/webhook/internal/toggle` | Switch ON/OFF webhook internal: `{"enabled": true}` atau `{"enabled": false}` |
 | `GET` | `/groups` | Daftar grup WA yang diikuti (untuk mengambil JID `@g.us`) |
-| `POST` | `/send` | Kirim pesan teks (opsional `reply_to`, `reply_sender`, `reply_text` untuk reply/quote) |
-| `POST` | `/delete/everyone` | Hapus pesan untuk semua orang (revoke): `{"to": "...", "message_id": "...", "sender": ""}` |
-| `POST` | `/delete/me` | Hapus pesan untuk saya sendiri (app state sync): `{"to": "...", "message_id": "...", "from_me": true, "sender": "", "timestamp": 0}` |
+| `GET` | `/messages` | Riwayat pesan teks 7×24 jam dari `messages.db` (query opsional: `chat`, `limit` maks 200) |
+| `POST` | `/send` | Kirim pesan teks. Untuk reply cukup kirim `reply_to` + `text` (field `to`, `reply_sender`, `reply_text` otomatis diisi dari riwayat 7×24 jam bila tersedia) |
+| `POST` | `/delete/everyone` | Hapus pesan untuk semua orang (revoke). Cukup `message_id` bila masih ada di riwayat 7×24 jam |
+| `POST` | `/delete/me` | Hapus pesan untuk saya sendiri (app state sync). Cukup `message_id` bila masih ada di riwayat 7×24 jam |
 | `POST` | `/logout` | Putuskan & reset sesi untuk login ulang |
 
 ## Rencana Mendatang (`ROADMAP.md`)
