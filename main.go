@@ -404,6 +404,10 @@ func main() {
 
 	mux := http.NewServeMux()
 	// Public UI & auth routes (in-page login, zero browser Basic Auth popup)
+	if err := mgr.initSecurity(); err != nil {
+		log.Fatalf("gagal menyiapkan keamanan akun: %v", err)
+	}
+
 	mux.HandleFunc("/", mgr.handleUI)
 	mux.HandleFunc("/doc", mgr.handleDoc)
 	mux.HandleFunc("/auth/login", mgr.handleAuthLogin)
@@ -412,6 +416,9 @@ func main() {
 
 	// Protected API routes
 	api := http.NewServeMux()
+	for _, p := range []string{"/auth/bind", "/auth/unbind", "/auth/password"} {
+		api.HandleFunc(p, mgr.handleBinding)
+	}
 	api.HandleFunc("/accounts", mgr.handleAccounts)
 	api.HandleFunc("/accounts/token", mgr.handleAccountTokenRotate)
 	api.HandleFunc("/status", mgr.handleStatus)
@@ -433,6 +440,7 @@ func main() {
 		"/webhook", "/webhook/internal", "/webhook/internal/toggle",
 		"/settings/groups", "/groups", "/messages",
 		"/send", "/delete/everyone", "/delete/me", "/logout",
+		"/auth/bind", "/auth/unbind", "/auth/password",
 	} {
 		mux.Handle(p, protected)
 	}
@@ -953,6 +961,15 @@ func (m *Manager) authMiddleware(next http.Handler) http.Handler {
 			info.AccountID = acct
 		}
 		ctx := context.WithValue(r.Context(), ctxAuthKey, info)
+		// Endpoint berisi data akun: master wajib sudah terikat ke akun tujuan.
+		switch r.URL.Path {
+		case "/accounts", "/accounts/token", "/logout", "/auth/bind", "/auth/unbind", "/auth/password":
+		default:
+			if sess, err := m.resolveSession(r.WithContext(ctx)); err == nil && !m.canAccess(r, info, sess.id) {
+				writeLocked(w, sess.id)
+				return
+			}
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -1595,16 +1612,24 @@ func (m *Manager) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			} else if loggedIn {
 				st = "connected"
 			}
+			passHash, _ := m.passHash(id)
+			unlocked := m.canAccess(r, info, id)
+			jid, hookOn, groupInfo := s.currentJID(), hook != "", grpMode
+			if !unlocked {
+				jid, hookOn, groupInfo = "", false, ""
+			}
 			items = append(items, map[string]interface{}{
+				"has_password":      passHash != "",
+				"unlocked":          unlocked,
 				"account_id":        id,
 				"label":             label,
-				"account_jid":       s.currentJID(),
+				"account_jid":       jid,
 				"status":            st,
 				"connected":         loggedIn,
 				"device_name":       devName,
 				"device_platform":   devPlat,
-				"webhook_active":    hook != "",
-				"group_listen_mode": grpMode,
+				"webhook_active":    hookOn,
+				"group_listen_mode": groupInfo,
 				"has_token":         hasToken,
 			})
 		}
@@ -1650,8 +1675,12 @@ func (m *Manager) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		devName := envOrStr(req.DeviceName, m.defaultDevName)
 		_, pairCli, platName := resolveDevicePlatform(envOrStr(req.DevicePlatform, m.defaultDevPlat))
-		token := generateToken("wa_acc_", 16)
-		tokHash := hashToken(token)
+		// Tanpa akses penuh, token baru dibuat setelah password akun dipasang.
+		token, tokHash := "", ""
+		if masterFullAccess() {
+			token = generateToken("wa_acc_", 16)
+			tokHash = hashToken(token)
+		}
 		label := strings.TrimSpace(req.Label)
 		if label == "" {
 			label = id
@@ -1685,7 +1714,9 @@ func (m *Manager) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		m.mu.Lock()
 		m.sessions[id] = sess
-		m.tokenToAccount[tokHash] = id
+		if tokHash != "" {
+			m.tokenToAccount[tokHash] = id
+		}
 		m.mu.Unlock()
 
 		if err := sess.initClient(m.appCtx); err != nil {
@@ -1714,6 +1745,10 @@ func (m *Manager) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		sess := m.getSession(id)
 		if sess == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "akun tidak ditemukan"})
+			return
+		}
+		if hash, err := m.passHash(id); err != nil || (hash != "" && !m.canAccess(r, info, id)) {
+			writeLocked(w, id)
 			return
 		}
 		sess.stopOnce.Do(func() { close(sess.stopCh) })
@@ -1780,6 +1815,10 @@ func (m *Manager) handleAccountTokenRotate(w http.ResponseWriter, r *http.Reques
 	sess := m.getSession(id)
 	if sess == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "akun tidak ditemukan"})
+		return
+	}
+	if !m.canAccess(r, info, id) {
+		writeLocked(w, id)
 		return
 	}
 	newToken := generateToken("wa_acc_", 16)
@@ -2490,6 +2529,11 @@ func (m *Manager) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if s == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "akun tidak ditemukan"})
+		return
+	}
+
+	if !m.canAccess(r, info, s.id) {
+		writeLocked(w, s.id)
 		return
 	}
 

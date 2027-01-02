@@ -5,21 +5,16 @@
 <meta charset="utf-8"/>
 <meta content="width=device-width,initial-scale=1" name="viewport"/>
 <title>WA Gateway Slim</title>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <link href="/static/app.css" rel="stylesheet"/>
 </head>
 <body>
 <!-- In-page login (password/API_KEY only, NO username, NO browser popup) -->
-<div class="card" id="loginView">
-<h1>WA Gateway Slim</h1>
-<p class="muted">Masukkan <strong>API_KEY</strong> (atau <code>account_token</code>) untuk membuka dashboard. Tidak perlu username.</p>
-<form onsubmit="doLogin(event)">
-<label class="field" for="loginKey">API key atau token akun</label>
-<input autocomplete="current-password" id="loginKey" placeholder="API_KEY / MASTER_API_KEY / account_token" required="" type="password"/>
-<button type="submit">Masuk</button>
-</form>
-<div class="msg err" id="loginMsg" role="status"></div>
-<div><a class="muted" href="/doc">Dokumentasi (/doc)</a></div>
-</div>
+<div id="loginView">
+<div class="hero"><div class="brand">WA Gateway</div><h1>Satu gerbang untuk banyak nomor, tiap nomor punya kuncinya sendiri.</h1></div>
+<div class="signin"><h2>Masuk ke layanan</h2><p class="muted">Gunakan API_KEY atau token akun. Password akun diminta setelah ini.</p>
+<form onsubmit="doLogin(event)"><label class="field" for="loginKey">API key atau token akun</label><input autocomplete="off" id="loginKey" required type="password"><button type="submit">Masuk</button></form>
+<div class="msg err" id="loginMsg" role="status"></div><p><a class="muted" href="/doc">Baca dokumentasi API</a></p></div></div>
 <!-- Dashboard View -->
 <div class="hidden" id="appView">
 
@@ -29,7 +24,17 @@
 
 
 <aside><div class="brand">WA Gateway</div><nav aria-label="Menu utama"><button data-view="home" type="button">Ringkasan</button><button data-view="msg" type="button">Pesan</button><button data-view="hook" type="button">Webhook</button><button data-view="grp" type="button">Grup</button><button data-view="acct" type="button">Akun</button></nav><a href="/doc">Dokumentasi API</a></aside>
-<main><header><div><h1 id="title">Ringkasan</h1><div class="muted" id="jid">Memuat status...</div><div class="muted" id="pollInfo"></div></div><div class="tools"><span class="badge" id="badge">...</span><select aria-label="Akun aktif" id="acctSelect" onchange="switchAccount(this.value)"></select><button class="small sec" onclick="refresh()">Refresh</button><button class="small sec" onclick="doUILogout()" title="Keluar dari dashboard">Keluar</button></div></header><div class="msg err" id="topErr" role="status"></div>
+<main><header><div><h1 id="title">Ringkasan</h1><div class="muted" id="jid">Memuat status...</div><div class="muted" id="pollInfo"></div></div><div class="tools"><span class="badge" id="badge">...</span><select aria-label="Akun aktif" id="acctSelect" onchange="switchAccount(this.value)"></select><button class="small sec" onclick="refresh()">Muat ulang</button><button class="small sec bound" onclick="openPassword()">Ganti password</button><button class="small sec bound" onclick="unbindAccount()">Lepas ikatan</button><button class="small sec" onclick="doUILogout()" title="Keluar dari dashboard">Keluar</button></div></header><div class="msg err" id="topErr" role="status"></div>
+<form id="gate" onsubmit="bindAccount(event)">
+<svg viewBox="0 0 64 64" width="56" height="56" aria-hidden="true"><path d="M20 30V20a12 12 0 0 1 24 0v10" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round"/><rect x="12" y="29" width="40" height="28" rx="7" fill="currentColor"/><circle cx="32" cy="43" r="4.5" fill="var(--ink)"/></svg>
+<h2 id="gateTitle"></h2><p id="gateHint"></p>
+<label class="field">Password akun<input id="gatePass" type="password" required autocomplete="current-password"></label>
+<label class="field" id="gateAgainBox">Ulangi password<input id="gateAgain" type="password" autocomplete="new-password"></label>
+<button id="gateBtn">Buka akun</button><div class="msg" id="gateMsg" role="status"></div></form>
+<dialog id="pwDialog"><form onsubmit="changePassword(event)"><h2>Ganti password akun</h2><p class="muted">Browser lain yang terikat ke akun ini akan terlepas.</p>
+<label class="field">Password lama<input id="pwOld" type="password" required autocomplete="current-password"></label>
+<label class="field">Password baru (minimal 8 karakter)<input id="pwNew" type="password" required minlength="8" autocomplete="new-password"></label>
+<div class="btn-row"><button>Simpan password</button><button type="button" class="sec" onclick="$('pwDialog').close()">Batal</button></div><div class="msg err" id="pwMsg" role="status"></div></form></dialog>
 <section data-page="home"><div class="stats"><div class="stat"><span>Akun terhubung</span><strong id="sConn">–</strong></div><div class="stat"><span>Webhook eksternal</span><strong id="sHook">–</strong></div><div class="stat"><span>Webhook internal</span><strong id="sInt">–</strong></div><div class="stat"><span>Filter grup</span><strong id="sGrp">–</strong></div></div><div class="card hidden" id="pairCard">
 <h2>Tautkan Perangkat (QR atau Nomor HP)</h2>
 <div class="muted" id="qrBox">Menunggu QR code...</div>
@@ -116,5 +121,5 @@
 <label class="field">Nama akun<input id="newAcctLabel" placeholder="CS Toko"></label>
 <label class="field">Nama perangkat<input id="newDevName" placeholder="Bawaan server"></label>
 <label class="field">Ikon perangkat<select id="newDevPlat"><option value="">Bawaan server</option><option value="CHROME">CHROME</option><option value="DESKTOP">DESKTOP</option><option value="FIREFOX">FIREFOX</option><option value="SAFARI">SAFARI</option><option value="EDGE">EDGE</option><option value="OPERA">OPERA</option><option value="IPAD">IPAD</option><option value="ANDROID_TABLET">ANDROID_TABLET</option></select></label></div><div class="btn-row"><button>Buat akun</button></div></form></section></main></div>
-<script src="/static/accounts.js"></script><script src="/static/groups.js"></script><script src="/static/app.js"></script></body>
+<script src="/static/lock.js"></script><script src="/static/accounts.js"></script><script src="/static/groups.js"></script><script src="/static/app.js"></script></body>
 </html>

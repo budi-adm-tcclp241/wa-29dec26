@@ -147,3 +147,10 @@ API_KEY=rahasia DB_PATH=./session.db PORT=8080 go run .
 - `whatsmeow` bukan library resmi WhatsApp; hindari pengiriman massal/spam untuk meminimalkan risiko pembatasan nomor.
 - WhatsApp mengeluarkan perangkat tertaut bila HP utama tidak dipakai >14 hari atau perangkat tertaut tidak aktif >30 hari.
 - Perbarui versi `whatsmeow` secara berkala agar tidak terkena `ClientOutdated`.
+
+## Kunci per Akun
+
+- `API_KEY` mengelola daftar akun. Isi akun (pesan, grup, webhook, logout, token) butuh password akun lewat `POST /auth/bind`, atau `account_token`.
+- Password dipasang saat akun pertama kali dibuka. Pasang segera setelah deploy.
+- Skrip lama yang memakai master key akan mendapat `403 account_locked`. Ganti ke `account_token`, atau set `MASTER_FULL_ACCESS=true`.
+- Lupa password: set `RESET_PASSWORD=<id_akun>`, deploy, lalu hapus variabel itu.

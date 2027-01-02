@@ -1,6 +1,7 @@
 
     let isMaster = false;
     let currentAcct = 'default';
+    try { currentAcct = localStorage.getItem('wa_acct') || 'default'; } catch (e) {}
     let hookLoaded = false;
     let grpLoaded = false;
     let pollTimer = null;
@@ -73,7 +74,7 @@
         return;
       }
       isMaster = !!d.is_master;
-      currentAcct = d.account_id || 'default';
+      currentAcct = d.account_id || currentAcct;
       document.getElementById('loginKey').value = '';
       showApp();
     }
@@ -107,6 +108,9 @@
 
     function switchAccount(id) {
       currentAcct = id;
+      try { localStorage.setItem('wa_acct', id); } catch (e) {}
+      clearAccountView();
+      syncLock();
       hookLoaded = false;
       grpLoaded = false;
       document.getElementById('internalList').innerHTML = '';
@@ -147,6 +151,7 @@
         const res = await apiFetch('/status');
         if (res.status === 401) { showLogin(); return; }
         const d = await res.json();
+        if (d.code === 'account_locked') { setLock(true); renderOverview(); return; }
         if (!res.ok) { document.getElementById('topErr').textContent = d.error || 'Gagal memuat status'; scheduleNext(false); return; }
         const badge = document.getElementById('badge');
         const pairCard = document.getElementById('pairCard');
@@ -347,6 +352,7 @@
       const view = btn.dataset.view;
       document.querySelectorAll('[data-page]').forEach(s => s.classList.toggle('hidden', s.dataset.page !== view));
       document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-current', b === btn ? 'page' : 'false'));
+      document.querySelector('main').dataset.view = view;
       document.getElementById('title').textContent = btn.textContent;
       history.replaceState(null, '', '#' + view);
     }
