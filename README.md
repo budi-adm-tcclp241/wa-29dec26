@@ -6,7 +6,8 @@ WA gateway ringan (*seamless slim*) satu akun berbasis Go + `whatsmeow`:
 - **Nama & icon perangkat kustom** lewat env `DEVICE_NAME` dan `DEVICE_PLATFORM`
 - **Sesi awet** disimpan di SQLite (khusus kredensial & kunci sesi, **tanpa menyimpan riwayat pesan**)
 - **Auto-reconnect & watchdog** + deteksi putus permanen agar status selalu akurat
-- **Teks saja** — kirim pesan ke personal maupun grup, dan teruskan pesan teks masuk ke Webhook (lazy worker — aktif hanya saat URL diisi)
+- **Teks saja** — kirim pesan personal/grup, **reply (quote)**, **hapus untuk semua orang (revoke)**, dan **hapus untuk saya**
+- **Webhook eksternal & internal** — worker eksternal *lazy* (aktif hanya saat URL diisi), serta **Webhook Internal (Default)** dengan switch **ON/OFF** dan buffer RAM maks 50 pesan (default **OFF** untuk hemat RAM)
 
 ## Deploy ke Railway (CI/CD Otomatis)
 
@@ -18,6 +19,7 @@ WA gateway ringan (*seamless slim*) satu akun berbasis Go + `whatsmeow`:
    - `API_KEY` — kunci akses untuk Basic Auth semua endpoint & Web UI (username bebas, password = `API_KEY`). Server menolak start bila kosong.
 4. *(Opsional)* Environment Variable tambahan:
    - `WEBHOOK_URL` — URL tujuan untuk menerima pesan teks masuk. **Catatan:** bila env ini diisi, nilainya menimpa URL yang disimpan lewat Web UI setiap kali server restart.
+   - `WEBHOOK_INTERNAL` — `true`/`false` untuk status awal webhook internal (default `false`; bila diisi, menimpa posisi switch Web UI tiap restart).
    - `DEVICE_NAME` — nama perangkat yang tampil di *Perangkat Tertaut* WhatsApp (default: `Chrome (Linux)`).
    - `DEVICE_PLATFORM` — icon platform bawaan WhatsApp: `CHROME` (default), `DESKTOP`, `FIREFOX`, `SAFARI`, `EDGE`, `OPERA`, `IPAD`, atau `ANDROID_TABLET`.
    - Perubahan `DEVICE_NAME`/`DEVICE_PLATFORM` hanya berlaku untuk **pairing baru** (logout lalu tautkan ulang sekali).
@@ -31,14 +33,26 @@ Semua route menggunakan **HTTP Basic Auth** (username bebas, password = `API_KEY
 
 | Method | Path | Deskripsi |
 | :--- | :--- | :--- |
-| `GET` | `/` | Web UI (status, QR / pairing code, webhook, kirim pesan tes, daftar grup) |
-| `GET` | `/doc` | Dokumentasi lengkap pengguna & API |
-| `GET` | `/status` | Status koneksi, JID akun, QR base64, pairing code, dan status webhook |
+| `GET` | `/` | Web UI (status, QR / pairing code, webhook eksternal & internal, kirim/reply pesan, hapus pesan, daftar grup) |
+| `GET` | `/doc` | Dokumentasi lengkap pengguna, API, dan ringkasan roadmap |
+| `GET` | `/status` | Status koneksi, JID akun, QR base64, pairing code, status webhook eksternal & internal |
 | `POST` | `/pair` | Minta pairing code: `{"phone": "08123456789"}` atau `628123456789` |
-| `POST` | `/webhook` | Set / nonaktifkan URL webhook: `{"url": "https://example.com/hook"}` atau `{"url": ""}` |
+| `POST` | `/webhook` | Set / nonaktifkan webhook eksternal: `{"url": "https://example.com/hook"}` atau `{"url": ""}` |
+| `GET` | `/webhook/internal` | Ambil status & isi buffer webhook internal (maks 50 pesan teks terbaru di RAM) |
+| `DELETE` | `/webhook/internal` | Kosongkan buffer webhook internal |
+| `POST` | `/webhook/internal/toggle` | Switch ON/OFF webhook internal: `{"enabled": true}` atau `{"enabled": false}` |
 | `GET` | `/groups` | Daftar grup WA yang diikuti (untuk mengambil JID `@g.us`) |
-| `POST` | `/send` | Kirim pesan teks ke personal atau grup |
+| `POST` | `/send` | Kirim pesan teks (opsional `reply_to`, `reply_sender`, `reply_text` untuk reply/quote) |
+| `POST` | `/delete/everyone` | Hapus pesan untuk semua orang (revoke): `{"to": "...", "message_id": "...", "sender": ""}` |
+| `POST` | `/delete/me` | Hapus pesan untuk saya sendiri (app state sync): `{"to": "...", "message_id": "...", "from_me": true, "sender": "", "timestamp": 0}` |
 | `POST` | `/logout` | Putuskan & reset sesi untuk login ulang |
+
+## Rencana Mendatang (`ROADMAP.md`)
+
+> **Status: belum dieksekusi.** Detail lengkap langkah migrasi ada di [`ROADMAP.md`](ROADMAP.md).
+
+- Penanda akun API (`MASTER_API_KEY` + `account_token` per akun / header `X-Account-ID`) serta field `account_id` dan `account_jid` di setiap respons API dan payload webhook.
+- Migrasi arsitektur ke **multiple persistent logins** (multi-akun) memakai satu SQLite container (`container.GetAllDevices()`) dengan isolasi sesi, reconnect, watchdog, dan buffer webhook per akun.
 
 ## Menjalankan Lokal
 
