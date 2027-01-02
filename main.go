@@ -2449,7 +2449,7 @@ func (m *Manager) handleLogout(w http.ResponseWriter, r *http.Request) {
 			targetID = strings.TrimSpace(info.AccountID)
 		}
 		if targetID == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "wajib sertakan account_id (header X-Account-ID atau body {"account_id":"..."}) agar tidak salah logout akun lain"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "wajib sertakan account_id (header X-Account-ID atau body {\"account_id\":\"...\"}) agar tidak salah logout akun lain"})
 			return
 		}
 		if req.AccountID != "" && info.AccountID != "" && strings.TrimSpace(req.AccountID) != info.AccountID {
