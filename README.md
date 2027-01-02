@@ -1,67 +1,79 @@
 # wa-29dec26
 
-WA gateway ringan (*seamless slim*) satu akun berbasis Go + `whatsmeow`:
-- **Web UI simpel** + dokumentasi bawaan di **`/doc`**, dengan proteksi **Basic Auth (`API_KEY`)**
-- **Tautkan perangkat** via **QR Code** atau **Pairing Code nomor HP** (mendukung format `08...` maupun `628...`)
+WA gateway ringan (*seamless slim*) berbasis Go + `whatsmeow` dengan dukungan **multi-akun persisten**:
+- **Login Web UI di dalam halaman** — cukup masukkan **`API_KEY`** / **`MASTER_API_KEY`** atau **`account_token`** (tanpa username & tanpa popup alert browser)
+- **Multi-akun persisten** — satu SQLite container (`session.db`) + registry akun (`meta.db`), otomatis memigrasi deploy single-account lama ke akun `default`
+- **Penanda akun API** — setiap respons API & webhook menyertakan `account_id` dan `account_jid`
+- **Tautkan perangkat** via **QR Code** atau **Pairing Code nomor HP** (`08...` maupun `628...`)
 - **Nama & icon perangkat kustom** lewat env `DEVICE_NAME` dan `DEVICE_PLATFORM`
-- **Sesi awet** disimpan di SQLite (`/data/session.db`) terpisah dari riwayat pesan
-- **Riwayat teks 7×24 jam** di SQLite terpisah (`/data/messages.db`, default `HISTORY_TTL_HOURS=168`, auto-hapus tiap 1 jam) sehingga **reply** dan **hapus pesan** cukup mengirim ID pesan saja tanpa perlu repot mengisi pengirim/cuplikan teks
-- **Filter grup yang didengar** (`all`, `allowlist`, `none`) untuk mengabaikan grup trafik tinggi **sebelum** teks/riwayat/webhook diproses (hemat CPU, RAM, & DB)
-- **Auto-reconnect & watchdog** + deteksi putus permanen agar status selalu akurat
+- **Riwayat teks 7×24 jam** di SQLite terpisah (`messages.db`, terisolasi per akun, auto-hapus tiap 1 jam) sehingga **reply** dan **hapus pesan** cukup mengirim ID pesan
+- **Filter grup yang didengar** (`all`, `allowlist`, `none`) per akun untuk mengabaikan grup trafik tinggi **sebelum** teks/riwayat/webhook diproses
 - **Teks saja** — kirim pesan personal/grup, **reply (quote)**, **hapus untuk semua orang (revoke)**, dan **hapus untuk saya**
-- **Webhook eksternal & internal** — worker eksternal *lazy* (aktif hanya saat URL diisi), serta **Webhook Internal (Default)** dengan switch **ON/OFF** dan buffer RAM maks 50 pesan (default **OFF** untuk hemat RAM)
+- **Webhook eksternal & internal** — worker eksternal *shared & lazy*, serta **Webhook Internal (Default)** per akun dengan switch **ON/OFF** dan buffer RAM maks 50 pesan
 
 ## Deploy ke Railway (CI/CD Otomatis)
 
 1. Buka [Railway](https://railway.app) → **New Project** → **Deploy from GitHub repo** → pilih `diarmacpro/wa-29dec26`.
-2. **Wajib** tambahkan **Volume** di service tersebut:
+2. **Wajib** tambahkan **Volume**:
    - **Mount Path:** `/data`
-   - Menyimpan `/data/session.db`, `/data/messages.db`, `/data/webhook.txt`, `/data/webhook_internal.txt`, dan `/data/group_filter.json`.
+   - Menyimpan `/data/session.db`, `/data/meta.db`, dan `/data/messages.db`.
 3. **Wajib** tambahkan Environment Variable:
-   - `API_KEY` — kunci akses untuk Basic Auth semua endpoint & Web UI (username bebas, password = `API_KEY`). Server menolak start bila kosong.
+   - `API_KEY` — kunci akses master (username tidak diperlukan). Server menolak start bila `API_KEY` maupun `MASTER_API_KEY` kosong.
 4. *(Opsional)* Environment Variable tambahan:
-   - `ALLOWED_GROUPS` — filter grup awal: `all`, `none`, atau daftar JID grup dipisah koma (mis. `1203630...@g.us,1203631...@g.us`). Bila diisi, menimpa pengaturan Web UI tiap restart.
-   - `HISTORY_TTL_HOURS` — lama simpan riwayat teks di `messages.db` dalam jam (default: `168` = 7×24 jam; isi `0` untuk menonaktifkan).
-   - `WEBHOOK_URL` — URL tujuan untuk menerima pesan teks masuk. **Catatan:** bila env ini diisi, nilainya menimpa URL yang disimpan lewat Web UI setiap kali server restart.
-   - `WEBHOOK_INTERNAL` — `true`/`false` untuk status awal webhook internal (default `false`; bila diisi, menimpa posisi switch Web UI tiap restart).
-   - `DEVICE_NAME` — nama perangkat yang tampil di *Perangkat Tertaut* WhatsApp (default: `Chrome (Linux)`).
-   - `DEVICE_PLATFORM` — icon platform bawaan WhatsApp: `CHROME` (default), `DESKTOP`, `FIREFOX`, `SAFARI`, `EDGE`, `OPERA`, `IPAD`, atau `ANDROID_TABLET`.
-   - Perubahan `DEVICE_NAME`/`DEVICE_PLATFORM` hanya berlaku untuk **pairing baru** (logout lalu tautkan ulang sekali).
-5. Buka **Settings → Networking → Generate Domain**, lalu buka domain tersebut untuk scan QR atau masukkan nomor HP.
+   - `MASTER_API_KEY` — bila diisi, menimpa `API_KEY` sebagai master key.
+   - `MAX_ACCOUNTS` — batas maksimum akun WA (default: `5`).
+   - `ALLOWED_GROUPS` — filter grup awal untuk akun `default`: `all`, `none`, atau daftar JID dipisah koma.
+   - `HISTORY_TTL_HOURS` — lama simpan riwayat teks di `messages.db` dalam jam (default: `168` = 7×24 jam; `0` = nonaktif).
+   - `WEBHOOK_URL` — URL webhook eksternal awal untuk akun `default`.
+   - `WEBHOOK_INTERNAL` — `true`/`false` webhook internal awal untuk akun `default`.
+   - `DEVICE_NAME` — nama perangkat default di *Perangkat Tertaut* (default: `Chrome (Linux)`).
+   - `DEVICE_PLATFORM` — icon platform: `CHROME`, `DESKTOP`, `FIREFOX`, `SAFARI`, `EDGE`, `OPERA`, `IPAD`, atau `ANDROID_TABLET`.
+5. Buka **Settings → Networking → Generate Domain**, lalu buka domain tersebut dan masukkan `API_KEY` di halaman login.
 
-File `railway.json` sudah mengatur `overlapSeconds: 0` (mencegah bentrok sesi & korupsi SQLite) dan `drainingSeconds: 15` (memberi waktu shutdown aman).
+> **Catatan Deploy Railway vs Lokal:** Variabel di Railway diatur lewat tab **Variables** di dashboard Railway — bagian *Menjalankan Lokal* di bawah hanya untuk pengujian di komputer lokal dan **tidak memengaruhi** deployment Railway.
+
+File `railway.json` sudah mengatur `overlapSeconds: 0` (mencegah bentrok sesi & korupsi SQLite) dan `drainingSeconds: 15`.
 
 ## Endpoint API
 
-Semua route menggunakan **HTTP Basic Auth** (username bebas, password = `API_KEY`). Semua `POST` wajib mengirim header `Content-Type: application/json`.
+Autentikasi menerima salah satu dari:
+- Cookie sesi Web UI (dari `POST /auth/login` — **tanpa popup browser**)
+- Header `Authorization: Bearer <token>` (**disarankan untuk API**)
+- HTTP Basic Auth password (kompatibilitas lama)
+
+Gunakan `X-Account-ID: <id>` (atau `?account_id=<id>`) saat memakai master key; `account_token` otomatis terkunci ke akunnya. Semua `POST` wajib header `Content-Type: application/json`.
 
 | Method | Path | Deskripsi |
 | :--- | :--- | :--- |
-| `GET` | `/` | Web UI (status, QR / pairing code, webhook eksternal & internal, filter grup, kirim/reply pesan, hapus pesan, daftar grup) |
-| `GET` | `/doc` | Dokumentasi lengkap pengguna, API, dan ringkasan roadmap |
-| `GET` | `/status` | Status koneksi, JID akun, QR base64, pairing code, status webhook, `history_ttl_hours`, dan `group_listen_mode` |
-| `POST` | `/pair` | Minta pairing code: `{"phone": "08123456789"}` atau `628123456789` |
-| `POST` | `/webhook` | Set / nonaktifkan webhook eksternal: `{"url": "https://example.com/hook"}` atau `{"url": ""}` |
-| `GET` | `/webhook/internal` | Ambil status & isi buffer webhook internal (maks 50 pesan teks terbaru di RAM) |
-| `DELETE` | `/webhook/internal` | Kosongkan buffer webhook internal |
-| `POST` | `/webhook/internal/toggle` | Switch ON/OFF webhook internal: `{"enabled": true}` atau `{"enabled": false}` |
-| `GET` | `/settings/groups` | Baca mode & allowlist grup yang didengar |
-| `POST` | `/settings/groups` | Atur filter grup: `{"mode": "allowlist", "groups": ["1203630...@g.us"]}` (`all` / `allowlist` / `none`) |
-| `GET` | `/groups` | Daftar grup WA yang diikuti (untuk mengambil JID `@g.us`) |
-| `GET` | `/messages` | Riwayat pesan teks 7×24 jam dari `messages.db` (query opsional: `chat`, `limit` maks 200) |
-| `POST` | `/send` | Kirim pesan teks. Untuk reply cukup kirim `reply_to` + `text` (field `to`, `reply_sender`, `reply_text` otomatis diisi dari riwayat 7×24 jam bila tersedia) |
-| `POST` | `/delete/everyone` | Hapus pesan untuk semua orang (revoke). Cukup `message_id` bila masih ada di riwayat 7×24 jam |
-| `POST` | `/delete/me` | Hapus pesan untuk saya sendiri (app state sync). Cukup `message_id` bila masih ada di riwayat 7×24 jam |
-| `POST` | `/logout` | Putuskan & reset sesi untuk login ulang |
+| `POST` | `/auth/login` | Login Web UI: `{"key": "..."}` (tanpa username) |
+| `POST` | `/auth/logout` | Keluar dari sesi Web UI |
+| `GET` | `/accounts` | Daftar akun terdaftar |
+| `POST` | `/accounts` | Tambah akun baru (master only): `{"id": "cs_toko", "label": "CS Toko"}` |
+| `POST` | `/accounts/token` | Buat / rotasi `account_token` (master only) |
+| `DELETE` | `/accounts?account_id=...` | Hapus akun non-default (master only) |
+| `GET` | `/` | Web UI (login in-page, switcher akun, pairing, webhook, filter grup, kirim/reply, hapus) |
+| `GET` | `/doc` | Dokumentasi lengkap pengguna & API |
+| `GET` | `/status` | Status koneksi, `account_id`, `account_jid`, QR, pairing, webhook, riwayat, filter grup |
+| `POST` | `/pair` | Minta pairing code: `{"phone": "08123456789"}` |
+| `POST` | `/webhook` | Set / nonaktifkan webhook eksternal akun aktif |
+| `GET/DELETE` | `/webhook/internal` | Baca / bersihkan buffer webhook internal akun aktif |
+| `POST` | `/webhook/internal/toggle` | Switch ON/OFF webhook internal: `{"enabled": true}` |
+| `GET/POST` | `/settings/groups` | Baca / atur filter grup (`all` / `allowlist` / `none`) |
+| `GET` | `/groups` | Daftar grup WA akun aktif |
+| `GET` | `/messages` | Riwayat teks 7×24 jam akun aktif (`?chat=...&limit=50`) |
+| `POST` | `/send` | Kirim teks / reply (cukup `reply_to` + `text` bila ada di riwayat 7×24 jam) |
+| `POST` | `/delete/everyone` | Hapus untuk semua orang (revoke); cukup `message_id` bila di riwayat |
+| `POST` | `/delete/me` | Hapus untuk saya (app state sync); cukup `message_id` bila di riwayat |
+| `POST` | `/logout` | Logout sesi WhatsApp akun aktif |
 
-## Rencana Mendatang (`ROADMAP.md`)
+## Roadmap
 
-> **Status: belum dieksekusi.** Detail lengkap langkah migrasi ada di [`ROADMAP.md`](ROADMAP.md).
+Seluruh rencana perubahan disimpan rapi di folder [`roadmap/`](roadmap/):
+- [`roadmap/001-DONE-multi-account-api-marker.md`](roadmap/001-DONE-multi-account-api-marker.md) — **DONE** (multi-akun persisten, penanda akun API, & login tanpa username/popup)
 
-- Penanda akun API (`MASTER_API_KEY` + `account_token` per akun / header `X-Account-ID`) serta field `account_id` dan `account_jid` di setiap respons API dan payload webhook.
-- Migrasi arsitektur ke **multiple persistent logins** (multi-akun) memakai satu SQLite container (`container.GetAllDevices()`) dengan isolasi sesi, reconnect, watchdog, dan buffer webhook per akun.
+## Menjalankan Lokal (Opsional, Khusus Dev Komputer Sendiri)
 
-## Menjalankan Lokal
+Tidak memengaruhi deploy Railway (Railway tetap memakai `Dockerfile` + tab **Variables**):
 
 ```bash
 go mod tidy
