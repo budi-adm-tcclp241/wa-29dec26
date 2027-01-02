@@ -72,12 +72,20 @@ type Gateway struct {
 	internalWebhookBuf     []WebhookPayload
 	msgDB                  *sql.DB
 	historyTTL             time.Duration
+	groupFilterFile        string
+	groupListenMode        string              // "all", "allowlist", "none"
+	allowedGroups          map[string]struct{}
 	httpClient             *http.Client
 	webhookCh              chan webhookJob
 	webhookStarted         bool
 	restartingQR        bool
 	permanentDisconnect bool
 	downSince           time.Time
+}
+
+type GroupFilterConfig struct {
+	Mode   string   `json:"mode"`
+	Groups []string `json:"groups"`
 }
 
 type StoredMessage struct {
@@ -184,6 +192,10 @@ func main() {
 		}
 	}
 
+	groupFilterFile := filepath.Join(filepath.Dir(dbPath), "group_filter.json")
+	groupMode, allowedGroups := loadGroupFilter(groupFilterFile, os.Getenv("ALLOWED_GROUPS"))
+	log.Printf("Filter grup: mode=%s, jumlah_allowlist=%d", groupMode, len(allowedGroups))
+
 	internalWebhookFile := filepath.Join(filepath.Dir(dbPath), "webhook_internal.txt")
 	internalWebhookEnabled := false
 	if v := strings.TrimSpace(strings.ToLower(os.Getenv("WEBHOOK_INTERNAL"))); v != "" {
@@ -208,6 +220,9 @@ func main() {
 		internalWebhookFile:    internalWebhookFile,
 		msgDB:                  msgDB,
 		historyTTL:             historyTTL,
+		groupFilterFile:        groupFilterFile,
+		groupListenMode:        groupMode,
+		allowedGroups:          allowedGroups,
 		httpClient:  &http.Client{Timeout: 10 * time.Second},
 	}
 
@@ -244,6 +259,7 @@ func main() {
 	mux.HandleFunc("/webhook/internal/toggle", gw.handleInternalWebhookToggle)
 	mux.HandleFunc("/groups", gw.handleGroups)
 	mux.HandleFunc("/messages", gw.handleMessages)
+	mux.HandleFunc("/settings/groups", gw.handleGroupSettings)
 	mux.HandleFunc("/send", gw.handleSend)
 	mux.HandleFunc("/delete/everyone", gw.handleDeleteEveryone)
 	mux.HandleFunc("/delete/me", gw.handleDeleteMe)
@@ -383,6 +399,78 @@ func (g *Gateway) historyPruneLoop(ctx context.Context) {
 		case <-ticker.C:
 			g.pruneMessages()
 		}
+	}
+}
+
+func normalizeGroupList(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		s := strings.TrimSpace(item)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "@") {
+			s += "@g.us"
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func makeGroupSet(groups []string) map[string]struct{} {
+	m := make(map[string]struct{}, len(groups))
+	for _, g := range groups {
+		m[g] = struct{}{}
+	}
+	return m
+}
+
+func loadGroupFilter(path, envVal string) (string, map[string]struct{}) {
+	e := strings.TrimSpace(envVal)
+	if e != "" {
+		low := strings.ToLower(e)
+		switch low {
+		case "all":
+			return "all", make(map[string]struct{})
+		case "none":
+			return "none", make(map[string]struct{})
+		default:
+			groups := normalizeGroupList(strings.Split(e, ","))
+			return "allowlist", makeGroupSet(groups)
+		}
+	}
+	if b, err := os.ReadFile(path); err == nil {
+		var cfg GroupFilterConfig
+		if err := json.Unmarshal(b, &cfg); err == nil {
+			mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
+			if mode != "all" && mode != "allowlist" && mode != "none" {
+				mode = "all"
+			}
+			groups := normalizeGroupList(cfg.Groups)
+			return mode, makeGroupSet(groups)
+		}
+	}
+	return "all", make(map[string]struct{})
+}
+
+func (g *Gateway) isGroupAllowed(chat types.JID) bool {
+	jidStr := chat.ToNonAD().String()
+	g.mu.RLock()
+	mode := g.groupListenMode
+	_, ok := g.allowedGroups[jidStr]
+	g.mu.RUnlock()
+	switch mode {
+	case "none":
+		return false
+	case "allowlist":
+		return ok
+	default:
+		return true
 	}
 }
 
@@ -692,6 +780,9 @@ func (g *Gateway) handleEvent(raw interface{}) {
 		if chatServer != types.DefaultUserServer && chatServer != types.GroupServer && chatServer != types.HiddenUserServer {
 			return
 		}
+		if evt.Info.IsGroup && !g.isGroupAllowed(evt.Info.Chat) {
+			return
+		}
 		g.mu.RLock()
 		hook := g.webhookURL
 		internalOn := g.internalWebhookEnabled
@@ -920,6 +1011,8 @@ func (g *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"webhook_internal_limit":   internalWebhookCap,
 		"history_enabled":          g.msgDB != nil,
 		"history_ttl_hours":        int(g.historyTTL / time.Hour),
+		"group_listen_mode":        g.getGroupListenMode(),
+		"allowed_groups_count":     g.getAllowedGroupsCount(),
 	})
 }
 
@@ -1444,6 +1537,68 @@ func (g *Gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (g *Gateway) getGroupListenMode() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.groupListenMode
+}
+
+func (g *Gateway) getAllowedGroupsCount() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return len(g.allowedGroups)
+}
+
+func (g *Gateway) handleGroupSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		g.mu.RLock()
+		mode := g.groupListenMode
+		groups := make([]string, 0, len(g.allowedGroups))
+		for jid := range g.allowedGroups {
+			groups = append(groups, jid)
+		}
+		g.mu.RUnlock()
+		writeJSON(w, http.StatusOK, GroupFilterConfig{
+			Mode:   mode,
+			Groups: groups,
+		})
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		var cfg GroupFilterConfig
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
+		if mode != "all" && mode != "allowlist" && mode != "none" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode harus all, allowlist, atau none"})
+			return
+		}
+		groups := normalizeGroupList(cfg.Groups)
+		payload := GroupFilterConfig{Mode: mode, Groups: groups}
+		data, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		g.mu.RLock()
+		file := g.groupFilterFile
+		g.mu.RUnlock()
+		if err := os.WriteFile(file, data, 0o600); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menyimpan filter grup: " + err.Error()})
+			return
+		}
+		g.mu.Lock()
+		g.groupListenMode = mode
+		g.allowedGroups = makeGroupSet(groups)
+		g.mu.Unlock()
+		writeJSON(w, http.StatusOK, payload)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan GET atau POST"})
+	}
+}
+
 func (g *Gateway) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
@@ -1605,6 +1760,26 @@ const indexHTML = `<!doctype html>
   </div>
 
   <div class="card">
+    <div class="row">
+      <h2 style="margin:0;">Pengaturan Grup yang Didengar</h2>
+      <span id="grpModeBadge" class="badge">all</span>
+    </div>
+    <p class="muted">Saring grup yang diproses agar grup trafik tinggi tidak membebani riwayat DB maupun webhook. Pengecekan dilakukan sebelum teks/webhook diproses.</p>
+    <select id="grpMode" style="width:100%;font:inherit;font-size:14px;padding:9px 11px;border-radius:8px;border:1px solid #cfd5de;margin-top:6px;">
+      <option value="all">Semua Grup (all)</option>
+      <option value="allowlist">Hanya Grup Terpilih (allowlist)</option>
+      <option value="none">Tidak Ada Grup / Personal Saja (none)</option>
+    </select>
+    <textarea id="grpAllowlist" placeholder="Satu JID grup per baris, contoh: 1203630xxxxxxxxx@g.us"></textarea>
+    <div class="btn-row">
+      <button onclick="saveGroupFilter()">Simpan Filter Grup</button>
+      <button class="sec" onclick="pickGroups()">Pilih dari Daftar Grup</button>
+    </div>
+    <div id="grpFilterMsg" class="msg"></div>
+    <div id="grpPicker"></div>
+  </div>
+
+  <div class="card">
     <h2>Kirim Pesan Teks (Personal / Grup)</h2>
     <input id="to" placeholder="08123456789 atau 1203630xxxx@g.us" />
     <textarea id="text" placeholder="Tulis pesan teks..."></textarea>
@@ -1638,6 +1813,7 @@ const indexHTML = `<!doctype html>
 
   <script>
     let hookLoaded = false;
+    let grpLoaded = false;
     let pollTimer = null;
 
     function scheduleNext(isConnected) {
@@ -1680,6 +1856,17 @@ const indexHTML = `<!doctype html>
         topErr.textContent = d.last_error || '';
         updateHookBadge(!!d.webhook_active);
         updateInternalUI(!!d.webhook_internal_enabled, d.webhook_internal_count || 0, d.webhook_internal_limit || 50);
+        if (d.group_listen_mode) {
+          const mb = document.getElementById('grpModeBadge');
+          mb.textContent = d.group_listen_mode === 'allowlist'
+            ? 'allowlist (' + (d.allowed_groups_count || 0) + ')'
+            : d.group_listen_mode;
+          mb.className = d.group_listen_mode === 'all' ? 'badge' : 'badge ok';
+        }
+        if (!grpLoaded) {
+          loadGroupFilter();
+          grpLoaded = true;
+        }
         if (!hookLoaded) {
           document.getElementById('webhook').value = d.webhook_url || '';
           hookLoaded = true;
@@ -1855,6 +2042,89 @@ const indexHTML = `<!doctype html>
       } catch (e) {
         msg.className = 'msg err';
         msg.textContent = 'Gagal membersihkan buffer.';
+      }
+    }
+
+    async function loadGroupFilter() {
+      try {
+        const res = await fetch('/settings/groups');
+        const d = await res.json();
+        if (!res.ok) return;
+        document.getElementById('grpMode').value = d.mode || 'all';
+        document.getElementById('grpAllowlist').value = (d.groups || []).join('\n');
+      } catch (e) {}
+    }
+
+    async function saveGroupFilter() {
+      const mode = document.getElementById('grpMode').value;
+      const lines = document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean);
+      const msg = document.getElementById('grpFilterMsg');
+      msg.className = 'msg';
+      msg.textContent = 'Menyimpan...';
+      try {
+        const res = await fetch('/settings/groups', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode, groups: lines })
+        });
+        const d = await res.json();
+        if (!res.ok) {
+          msg.className = 'msg err';
+          msg.textContent = d.error || 'Gagal menyimpan filter grup.';
+          return;
+        }
+        document.getElementById('grpAllowlist').value = (d.groups || []).join('\n');
+        const mb = document.getElementById('grpModeBadge');
+        mb.textContent = d.mode === 'allowlist' ? 'allowlist (' + (d.groups || []).length + ')' : d.mode;
+        mb.className = d.mode === 'all' ? 'badge' : 'badge ok';
+        msg.className = 'msg oktxt';
+        msg.textContent = 'Filter grup disimpan: mode ' + d.mode + ' (' + (d.groups || []).length + ' grup).';
+      } catch (e) {
+        msg.className = 'msg err';
+        msg.textContent = 'Gagal terhubung ke server.';
+      }
+    }
+
+    async function pickGroups() {
+      const box = document.getElementById('grpPicker');
+      box.innerHTML = '<div class="muted">Memuat daftar grup...</div>';
+      try {
+        const res = await fetch('/groups');
+        const d = await res.json();
+        if (!res.ok) {
+          box.innerHTML = '<div class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>';
+          return;
+        }
+        const selected = new Set(document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean));
+        box.innerHTML = '';
+        if (!d.groups || !d.groups.length) {
+          box.innerHTML = '<div class="muted">Tidak ada grup ditemukan.</div>';
+          return;
+        }
+        d.groups.forEach(g => {
+          const row = document.createElement('label');
+          row.className = 'group-item';
+          row.style.display = 'flex';
+          row.style.alignItems = 'center';
+          row.style.gap = '8px';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.style.width = 'auto';
+          cb.style.margin = '0';
+          cb.checked = selected.has(g.jid);
+          cb.onchange = () => {
+            const cur = new Set(document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean));
+            if (cb.checked) cur.add(g.jid); else cur.delete(g.jid);
+            document.getElementById('grpAllowlist').value = Array.from(cur).join('\n');
+          };
+          const txt = document.createElement('span');
+          txt.textContent = g.name + ' (' + g.jid + ')';
+          row.appendChild(cb);
+          row.appendChild(txt);
+          box.appendChild(row);
+        });
+      } catch (e) {
+        box.innerHTML = '<div class="msg err">Gagal memuat daftar grup.</div>';
       }
     }
 
@@ -2039,6 +2309,8 @@ const docHTML = `<!doctype html>
         <tr><td><code>POST</code></td><td><code>/webhook/internal/toggle</code></td><td>Switch ON/OFF webhook internal: <code>{"enabled":true}</code> atau <code>{"enabled":false}</code></td></tr>
         <tr><td><code>GET</code></td><td><code>/groups</code></td><td>Daftar grup WA yang diikuti (<code>name</code> dan <code>jid</code>)</td></tr>
         <tr><td><code>GET</code></td><td><code>/messages</code></td><td>Riwayat pesan teks 7&times;24 jam dari <code>messages.db</code> (query opsional: <code>chat</code>, <code>limit</code> maks 200)</td></tr>
+        <tr><td><code>GET</code></td><td><code>/settings/groups</code></td><td>Baca mode &amp; allowlist grup yang didengar</td></tr>
+        <tr><td><code>POST</code></td><td><code>/settings/groups</code></td><td>Atur filter grup: <code>{"mode":"allowlist","groups":["1203630...@g.us"]}</code> (<code>all</code> / <code>allowlist</code> / <code>none</code>)</td></tr>
         <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim pesan teks (opsional <code>reply_to</code>, <code>reply_sender</code>, <code>reply_text</code> untuk reply)</td></tr>
         <tr><td><code>POST</code></td><td><code>/delete/everyone</code></td><td>Hapus pesan untuk semua orang (revoke)</td></tr>
         <tr><td><code>POST</code></td><td><code>/delete/me</code></td><td>Hapus pesan untuk saya sendiri (app state sync)</td></tr>
@@ -2113,6 +2385,7 @@ const docHTML = `<!doctype html>
         <tr><td><code>WEBHOOK_URL</code></td><td>Tidak</td><td>URL webhook eksternal awal. Bila diisi, menimpa nilai dari Web UI tiap restart.</td></tr>
         <tr><td><code>WEBHOOK_INTERNAL</code></td><td>Tidak</td><td><code>true</code>/<code>false</code> untuk status awal webhook internal (default <code>false</code>, menimpa switch Web UI tiap restart).</td></tr>
         <tr><td><code>HISTORY_TTL_HOURS</code></td><td>Tidak</td><td>Lama simpan riwayat pesan teks di <code>messages.db</code> dalam jam (default <code>168</code> = 7&times;24 jam; <code>0</code> = nonaktif).</td></tr>
+        <tr><td><code>ALLOWED_GROUPS</code></td><td>Tidak</td><td>Filter grup awal: <code>all</code>, <code>none</code>, atau daftar JID dipisah koma (menimpa pengaturan Web UI tiap restart).</td></tr>
         <tr><td><code>DEVICE_NAME</code></td><td>Tidak</td><td>Nama perangkat di <em>Perangkat Tertaut</em> (default <code>Chrome (Linux)</code>).</td></tr>
         <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, <code>OPERA</code>, <code>IPAD</code>, atau <code>ANDROID_TABLET</code>.</td></tr>
       </tbody>
