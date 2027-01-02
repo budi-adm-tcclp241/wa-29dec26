@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -119,22 +120,22 @@ type AccountRecord struct {
 }
 
 type Manager struct {
-	appCtx          context.Context
-	masterKey       string
-	cookieSecret    []byte
-	maxAccounts     int
-	defaultDevName  string
-	defaultDevPlat  string
-	container       *sqlstore.Container
-	metaDB          *sql.DB
-	msgDB           *sql.DB
-	historyTTL      time.Duration
-	httpClient      *http.Client
-	mu              sync.RWMutex
-	sessions        map[string]*AccountSession
-	tokenToAccount  map[string]string // sha256(token) -> account_id
-	webhookCh       chan webhookJob
-	webhookStarted  bool
+	appCtx         context.Context
+	masterKey      string
+	cookieSecret   []byte
+	maxAccounts    int
+	defaultDevName string
+	defaultDevPlat string
+	container      *sqlstore.Container
+	metaDB         *sql.DB
+	msgDB          *sql.DB
+	historyTTL     time.Duration
+	httpClient     *http.Client
+	mu             sync.RWMutex
+	sessions       map[string]*AccountSession
+	tokenToAccount map[string]string // sha256(token) -> account_id
+	webhookCh      chan webhookJob
+	webhookStarted bool
 }
 
 type AccountSession struct {
@@ -438,7 +439,9 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              "0.0.0.0:" + port,
-		Handler:           mux,
+		Handler:           securityHeaders(mux),
+		IdleTimeout:       120 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -697,7 +700,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
 			return nil, fmt.Errorf("migrasi kolom account_id gagal: %w", err)
 		}
 	}
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_acct_chat_ts ON messages(account_id, chat, ts)`); err != nil {
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_acct_chat_ts ON messages(account_id, chat, ts);
+		CREATE INDEX IF NOT EXISTS idx_messages_acct_ts ON messages(account_id, ts);
+		CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts)`); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -952,6 +957,17 @@ func (m *Manager) authMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
 func getAuth(r *http.Request) AuthInfo {
 	if v, ok := r.Context().Value(ctxAuthKey).(AuthInfo); ok {
 		return v
@@ -979,12 +995,19 @@ func (m *Manager) resolveSession(r *http.Request) (*AccountSession, error) {
 		if s := m.getSession("default"); s != nil {
 			return s, nil
 		}
+		// Pilih ID terkecil agar hasilnya konsisten (urutan map acak).
 		m.mu.RLock()
-		for _, s := range m.sessions {
-			m.mu.RUnlock()
-			return s, nil
+		defer m.mu.RUnlock()
+		var first *AccountSession
+		firstID := ""
+		for sid, candidate := range m.sessions {
+			if first == nil || sid < firstID {
+				first, firstID = candidate, sid
+			}
 		}
-		m.mu.RUnlock()
+		if first != nil {
+			return first, nil
+		}
 		return nil, fmt.Errorf("belum ada akun terdaftar")
 	}
 	sess := m.getSession(id)
@@ -1045,6 +1068,8 @@ func (m *Manager) deliverWebhook(url string, payload WebhookPayload) {
 			log.Printf("[%s] webhook percobaan %d gagal (%s): %v", payload.AccountID, attempt+1, payload.ID, err)
 			continue
 		}
+		// Kuras body (dibatasi) agar koneksi bisa dipakai ulang.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return
@@ -2525,6 +2550,10 @@ func (m *Manager) handleLogout(w http.ResponseWriter, r *http.Request) {
 // ---------- HTML Views (In-Page Password-Only Login, No Popup!) ----------
 
 func (m *Manager) handleUI(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(indexHTML))
 }
@@ -2541,7 +2570,8 @@ const indexHTML = `<!doctype html>
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>WA Gateway Slim</title>
   <style>
-    :root { color-scheme: light; }
+    :root { color-scheme: light dark; --bg:#f4f6f5; --card:#fff; --text:#17201c; --muted:#55635d; --line:#d9e0dc; --soft:#e9eeeb; --accent:#0f7a43; --danger:#b42318; }
+    @media (prefers-color-scheme: dark) { :root { --bg:#101613; --card:#18201c; --text:#e6ece9; --muted:#a3b1ab; --line:#2e3a34; --soft:#25302a; } }
     * { box-sizing: border-box; }
     body { font-family: system-ui, -apple-system, sans-serif; max-width: 580px; margin: 28px auto; padding: 0 16px; background: #f6f7f9; color: #181a1f; }
     .card { background: #fff; border: 1px solid #e3e6eb; border-radius: 12px; padding: 18px; margin-bottom: 14px; }
@@ -2579,6 +2609,23 @@ const indexHTML = `<!doctype html>
     .switch input:checked + .slider:before { transform: translateX(18px); }
     .hook-item { font-size: 12px; padding: 7px 9px; border: 1px solid #e6e9ef; border-radius: 6px; margin-top: 6px; background: #fafbfc; word-break: break-word; }
     .hidden { display: none; }
+    body { background:var(--bg); color:var(--text); max-width:1040px; line-height:1.45; }
+    #loginView { max-width:420px; margin:10vh auto; }
+    .card { background:var(--card); border-color:var(--line); min-width:0; }
+    .muted { color:var(--muted); } a { color:inherit; text-decoration:underline; }
+    input,textarea,select { background:var(--card); color:var(--text); border-color:var(--line); }
+    button { background:var(--accent); min-height:40px; } button.sec,.badge { background:var(--soft); color:var(--text); }
+    button.danger { background:var(--danger); } button.small { min-height:34px; }
+    button:disabled { opacity:.55; cursor:wait; }
+    :focus-visible, .switch input:focus-visible + .slider { outline:2px solid var(--accent); outline-offset:2px; }
+    .group-item,.hook-item,.code,#addAcctBox { background:var(--soft)!important; border-color:var(--line)!important; }
+    .group-item:hover { filter:brightness(.96); }
+    label.field { display:block; font-size:13px; font-weight:600; margin-top:10px; }
+    .btn-row { flex-wrap:wrap; } .btn-row button:not(.small) { flex:1 1 160px; width:auto; }
+    #groupsList,#grpPicker,#internalList { max-height:260px; overflow:auto; overflow-wrap:anywhere; }
+    .hidden { display:none!important; }
+    @media (min-width:860px) { #appView { display:grid; grid-template-columns:1fr 1fr; gap:14px; align-items:start; } #appView>.card { margin:0; } #appView>.card:first-child { grid-column:1/-1; } }
+    @media (prefers-reduced-motion:reduce) { * { transition:none!important; } }
   </style>
 </head>
 <body>
@@ -2587,10 +2634,11 @@ const indexHTML = `<!doctype html>
     <h1>WA Gateway Slim</h1>
     <p class="muted" style="margin-top:2px;">Masukkan <strong>API_KEY</strong> (atau <code>account_token</code>) untuk membuka dashboard. Tidak perlu username.</p>
     <form onsubmit="doLogin(event)">
+      <label class="field" for="loginKey">API key atau token akun</label>
       <input id="loginKey" type="password" placeholder="API_KEY / MASTER_API_KEY / account_token" autocomplete="current-password" required />
       <button type="submit">Masuk</button>
     </form>
-    <div id="loginMsg" class="msg err"></div>
+    <div id="loginMsg" role="status" class="msg err"></div>
     <div style="margin-top:10px;"><a href="/doc" class="muted">Dokumentasi (/doc)</a></div>
   </div>
 
@@ -2605,7 +2653,7 @@ const indexHTML = `<!doctype html>
         <div class="row">
           <span id="badge" class="badge">...</span>
           <button class="small sec" onclick="refresh()">Refresh</button>
-          <button id="logoutBtn" class="small danger hidden" onclick="doLogout()">Logout WA</button>
+          <button id="logoutBtn" class="small danger hidden" onclick="doLogout()">Putuskan WhatsApp</button>
           <button class="small sec" onclick="doUILogout()" title="Keluar dari dashboard">Keluar</button>
         </div>
       </div>
@@ -2618,13 +2666,15 @@ const indexHTML = `<!doctype html>
           <button id="toggleAddAcctBtn" class="small sec hidden" onclick="toggleAddAccount()">+ Akun</button>
         </div>
         <div id="addAcctBox" class="hidden" style="margin-top:10px;padding:10px;background:#f8fafc;border:1px solid #e3e6eb;border-radius:8px;">
+          <label class="field" for="newAcctId">ID akun</label>
           <input id="newAcctId" placeholder="ID akun (huruf/angka/_/-, mis. cs_toko)" />
+          <label class="field" for="newAcctLabel">Nama akun</label>
           <input id="newAcctLabel" placeholder="Label (mis. CS Toko)" />
           <div class="btn-row">
             <button onclick="createAccount()">Buat Akun Baru</button>
             <button class="sec" onclick="rotateToken()">Buat/Reset Token Akun Aktif</button>
           </div>
-          <div id="acctMsg" class="msg"></div>
+          <div id="acctMsg" role="status" class="msg"></div>
         </div>
       </div>
 
@@ -2632,7 +2682,7 @@ const indexHTML = `<!doctype html>
         <div id="pollInfo" class="muted"></div>
         <a href="/doc" class="muted">Dokumentasi (/doc)</a>
       </div>
-      <div id="topErr" class="msg err"></div>
+      <div id="topErr" role="status" class="msg err"></div>
     </div>
 
     <div id="pairCard" class="card hidden">
@@ -2644,7 +2694,7 @@ const indexHTML = `<!doctype html>
       <button class="sec" onclick="requestPair()">Minta Kode Pairing</button>
       <div class="muted">Kode pairing mengikuti masa aktif sesi QR (sekitar 160 detik).</div>
       <div id="pairCode" class="code hidden"></div>
-      <div id="pairMsg" class="msg"></div>
+      <div id="pairMsg" role="status" class="msg"></div>
     </div>
 
     <div class="card">
@@ -2652,12 +2702,13 @@ const indexHTML = `<!doctype html>
         <h2 style="margin:0;">Webhook Pesan Masuk (Teks Saja)</h2>
         <span id="hookBadge" class="badge">Nonaktif</span>
       </div>
+      <label class="field" for="webhook">URL webhook eksternal</label>
       <input id="webhook" placeholder="Kosongkan untuk menonaktifkan webhook eksternal" />
       <div class="btn-row">
         <button class="sec" onclick="saveWebhook(false)">Simpan &amp; Aktifkan</button>
         <button class="sec" onclick="saveWebhook(true)">Nonaktifkan</button>
       </div>
-      <div id="hookMsg" class="msg"></div>
+      <div id="hookMsg" role="status" class="msg"></div>
       <hr style="border:none;border-top:1px solid #eef0f4;margin:14px 0;" />
       <div class="row">
         <div>
@@ -2676,7 +2727,7 @@ const indexHTML = `<!doctype html>
         <button class="sec small" onclick="loadInternalWebhook()">Lihat Pesan</button>
         <button class="sec small" onclick="clearInternalWebhook()">Bersihkan</button>
       </div>
-      <div id="internalMsg" class="msg"></div>
+      <div id="internalMsg" role="status" class="msg"></div>
       <div id="internalList"></div>
     </div>
 
@@ -2686,35 +2737,43 @@ const indexHTML = `<!doctype html>
         <span id="grpModeBadge" class="badge">all</span>
       </div>
       <p class="muted">Saring grup yang diproses agar grup trafik tinggi tidak membebani DB maupun webhook.</p>
+      <label class="field" for="grpMode">Grup yang diproses</label>
       <select id="grpMode">
         <option value="all">Semua Grup (all)</option>
         <option value="allowlist">Hanya Grup Terpilih (allowlist)</option>
         <option value="none">Tidak Ada Grup / Personal Saja (none)</option>
       </select>
+      <label class="field" for="grpAllowlist">Daftar JID grup</label>
       <textarea id="grpAllowlist" placeholder="Satu JID grup per baris, contoh: 1203630xxxxxxxxx@g.us"></textarea>
       <div class="btn-row">
         <button onclick="saveGroupFilter()">Simpan Filter Grup</button>
         <button class="sec" onclick="pickGroups()">Pilih dari Daftar Grup</button>
       </div>
-      <div id="grpFilterMsg" class="msg"></div>
+      <div id="grpFilterMsg" role="status" class="msg"></div>
       <div id="grpPicker"></div>
     </div>
 
     <div class="card">
       <h2>Kirim Pesan Teks (Personal / Grup)</h2>
+      <label class="field" for="to">Tujuan</label>
       <input id="to" placeholder="08123456789 atau 1203630xxxx@g.us (opsional jika reply_to diisi)" />
+      <label class="field" for="text">Pesan</label>
       <textarea id="text" placeholder="Tulis pesan teks..."></textarea>
+      <label class="field" for="replyTo">ID pesan yang dibalas (opsional)</label>
       <input id="replyTo" placeholder="ID pesan yang dibalas (reply_to, opsional — bila tidak ada di riwayat 7x24j dikirim sebagai pesan biasa)" />
       <button onclick="sendMsg()">Kirim Pesan</button>
       <button class="sec" onclick="loadGroups()">Muat Daftar Grup</button>
-      <div id="sendMsgRes" class="msg"></div>
+      <div id="sendMsgRes" role="status" class="msg"></div>
       <div id="groupsList"></div>
     </div>
 
     <div class="card">
       <h2>Hapus Pesan</h2>
+      <label class="field" for="delMsgId">ID pesan</label>
       <input id="delMsgId" placeholder="ID pesan (message_id)" />
+      <label class="field" for="delTo">Chat tujuan (opsional)</label>
       <input id="delTo" placeholder="Chat tujuan (otomatis jika ada di riwayat 7x24j)" />
+      <label class="field" for="delSender">Pengirim asli (opsional)</label>
       <input id="delSender" placeholder="Pengirim asli (opsional, grup pesan orang lain)" />
       <label class="muted" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer;">
         <input id="delFromMe" type="checkbox" checked style="width:auto;margin:0;" />
@@ -2724,7 +2783,7 @@ const indexHTML = `<!doctype html>
         <button class="sec" onclick="deleteMsg('me')">Hapus untuk Saya</button>
         <button class="danger" onclick="deleteMsg('everyone')">Hapus untuk Semua</button>
       </div>
-      <div id="delMsgRes" class="msg"></div>
+      <div id="delMsgRes" role="status" class="msg"></div>
     </div>
   </div>
 
@@ -2735,9 +2794,26 @@ const indexHTML = `<!doctype html>
     let grpLoaded = false;
     let pollTimer = null;
 
+    // Tidak pernah throw; tombol pemicu dikunci selama permintaan non-GET.
+    async function safeFetch(url, opts = {}) {
+      const el = document.activeElement;
+      const btn = opts.method && el && el.tagName === 'BUTTON' ? el : null;
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(url, opts);
+        const data = await res.json().catch(() => ({ error: 'Respons server tidak valid (HTTP ' + res.status + ')' }));
+        if (res.status === 401 && url !== '/auth/login') showLogin();
+        return { ok: res.ok, status: res.status, json: async () => data };
+      } catch (e) {
+        return { ok: false, status: 0, json: async () => ({ error: 'Tidak dapat menghubungi server. Periksa koneksi lalu coba lagi.' }) };
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     function apiFetch(url, opts = {}) {
       const headers = Object.assign({}, opts.headers || {}, { 'X-Account-ID': currentAcct });
-      return fetch(url, Object.assign({}, opts, { headers }));
+      return safeFetch(url, Object.assign({}, opts, { headers }));
     }
 
     async function initAuth() {
@@ -2779,7 +2855,7 @@ const indexHTML = `<!doctype html>
       const key = document.getElementById('loginKey').value.trim();
       const msg = document.getElementById('loginMsg');
       msg.textContent = '';
-      const res = await fetch('/auth/login', {
+      const res = await safeFetch('/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ key })
@@ -2796,13 +2872,13 @@ const indexHTML = `<!doctype html>
     }
 
     async function doUILogout() {
-      await fetch('/auth/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      await safeFetch('/auth/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       showLogin();
     }
 
     async function loadAccounts() {
       try {
-        const res = await fetch('/accounts');
+        const res = await safeFetch('/accounts');
         if (res.status === 401) { showLogin(); return; }
         const d = await res.json();
         const sel = document.getElementById('acctSelect');
@@ -2841,7 +2917,7 @@ const indexHTML = `<!doctype html>
       const msg = document.getElementById('acctMsg');
       msg.className = 'msg';
       msg.textContent = 'Membuat akun...';
-      const res = await fetch('/accounts', {
+      const res = await safeFetch('/accounts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id, label })
@@ -2862,8 +2938,9 @@ const indexHTML = `<!doctype html>
     }
 
     async function rotateToken() {
+      if (!confirm('Buat token baru untuk akun "' + currentAcct + '"? Token lama langsung tidak berlaku.')) return;
       const msg = document.getElementById('acctMsg');
-      const res = await fetch('/accounts/token', {
+      const res = await safeFetch('/accounts/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ account_id: currentAcct })
@@ -2909,6 +2986,7 @@ const indexHTML = `<!doctype html>
         const res = await apiFetch('/status');
         if (res.status === 401) { showLogin(); return; }
         const d = await res.json();
+        if (!res.ok) { document.getElementById('topErr').textContent = d.error || 'Gagal memuat status'; scheduleNext(false); return; }
         const badge = document.getElementById('badge');
         const pairCard = document.getElementById('pairCard');
         const logoutBtn = document.getElementById('logoutBtn');
@@ -3044,6 +3122,7 @@ const indexHTML = `<!doctype html>
     }
 
     async function clearInternalWebhook() {
+      if (!confirm('Bersihkan semua pesan di buffer?')) return;
       const res = await apiFetch('/webhook/internal', { method: 'DELETE' });
       const d = await res.json();
       if (res.ok) {
@@ -3082,7 +3161,7 @@ const indexHTML = `<!doctype html>
       box.innerHTML = '<div class="muted">Memuat daftar grup...</div>';
       const res = await apiFetch('/groups');
       const d = await res.json();
-      if (!res.ok) { box.innerHTML = '<div class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>'; return; }
+      if (!res.ok) { box.innerHTML = '<div role="status" class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>'; return; }
       const selected = new Set(document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean));
       box.innerHTML = '';
       (d.groups || []).forEach(g => {
@@ -3129,6 +3208,8 @@ const indexHTML = `<!doctype html>
       const sender = document.getElementById('delSender').value.trim();
       const from_me = document.getElementById('delFromMe').checked;
       const out = document.getElementById('delMsgRes');
+      if (!message_id) { out.className = 'msg err'; out.textContent = 'Isi ID pesan terlebih dahulu.'; return; }
+      if (mode === 'everyone' && !confirm('Hapus pesan ini untuk semua orang? Tindakan ini tidak bisa dibatalkan.')) return;
       out.className = 'msg'; out.textContent = 'Memproses...';
       const endpoint = mode === 'everyone' ? '/delete/everyone' : '/delete/me';
       const payload = mode === 'everyone' ? { to, message_id, sender } : { to, message_id, from_me, sender };
@@ -3144,7 +3225,7 @@ const indexHTML = `<!doctype html>
       box.innerHTML = '<div class="muted">Memuat grup...</div>';
       const res = await apiFetch('/groups');
       const d = await res.json();
-      if (!res.ok) { box.innerHTML = '<div class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>'; return; }
+      if (!res.ok) { box.innerHTML = '<div role="status" class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>'; return; }
       box.innerHTML = '';
       (d.groups || []).forEach(g => {
         const el = document.createElement('div');
