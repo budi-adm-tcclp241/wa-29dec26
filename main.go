@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -14,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,51 +41,38 @@ import (
 )
 
 const (
-	maxBodyBytes    = 64 << 10 // 64 KB
-	webhookQueueCap = 100
-	webhookWorkers     = 2
-	internalWebhookCap = 50
-	watchdogEvery   = 30 * time.Second
+	maxBodyBytes           = 64 << 10 // 64 KB
+	webhookQueueCap        = 100
+	webhookWorkers         = 2
+	internalWebhookCap     = 50
+	watchdogEvery          = 30 * time.Second
 	watchdogAfter          = 2 * time.Minute
 	defaultHistoryTTLHours = 168 // 7x24 jam
 	historyPruneEvery      = 1 * time.Hour
+	defaultMaxAccounts     = 5
+	sessionCookieName      = "wa_session"
+	sessionCookieTTL       = 30 * 24 * time.Hour
 )
 
-var nonDigits = regexp.MustCompile(`\D`)
+var (
+	nonDigits     = regexp.MustCompile(`\D`)
+	validAcctIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{2,32}$`)
+)
+
+type ctxKey string
+
+const (
+	ctxAuthKey ctxKey = "authInfo"
+)
+
+type AuthInfo struct {
+	IsMaster  bool
+	AccountID string // resolved account id (empty only if master hits /accounts)
+}
 
 type webhookJob struct {
 	url     string
 	payload WebhookPayload
-}
-
-type Gateway struct {
-	initMu              sync.Mutex
-	mu                  sync.RWMutex
-	appCtx              context.Context
-	container           *sqlstore.Container
-	client              *whatsmeow.Client
-	deviceName          string
-	pairClient          whatsmeow.PairClientType
-	status              string
-	qrBase64            string
-	pairCode            string
-	lastError           string
-	webhookURL             string
-	webhookFile            string
-	internalWebhookEnabled bool
-	internalWebhookFile    string
-	internalWebhookBuf     []WebhookPayload
-	msgDB                  *sql.DB
-	historyTTL             time.Duration
-	groupFilterFile        string
-	groupListenMode        string              // "all", "allowlist", "none"
-	allowedGroups          map[string]struct{}
-	httpClient             *http.Client
-	webhookCh              chan webhookJob
-	webhookStarted         bool
-	restartingQR        bool
-	permanentDisconnect bool
-	downSince           time.Time
 }
 
 type GroupFilterConfig struct {
@@ -89,6 +81,7 @@ type GroupFilterConfig struct {
 }
 
 type StoredMessage struct {
+	AccountID  string `json:"account_id"`
 	ID         string `json:"id"`
 	Chat       string `json:"chat"`
 	Sender     string `json:"sender"`
@@ -100,6 +93,8 @@ type StoredMessage struct {
 }
 
 type WebhookPayload struct {
+	AccountID  string `json:"account_id"`
+	AccountJID string `json:"account_jid"`
 	ID         string `json:"id"`
 	From       string `json:"from"`
 	Chat       string `json:"chat"`
@@ -109,8 +104,70 @@ type WebhookPayload struct {
 	Timestamp  string `json:"timestamp"`
 }
 
+type AccountRecord struct {
+	ID              string
+	Label           string
+	TokenHash       string
+	JID             string
+	DeviceName      string
+	DevicePlatform  string
+	WebhookURL      string
+	WebhookInternal bool
+	GroupMode       string
+	AllowedGroups   []string
+	CreatedAt       int64
+}
+
+type Manager struct {
+	appCtx          context.Context
+	masterKey       string
+	cookieSecret    []byte
+	maxAccounts     int
+	defaultDevName  string
+	defaultDevPlat  string
+	container       *sqlstore.Container
+	metaDB          *sql.DB
+	msgDB           *sql.DB
+	historyTTL      time.Duration
+	httpClient      *http.Client
+	mu              sync.RWMutex
+	sessions        map[string]*AccountSession
+	tokenToAccount  map[string]string // sha256(token) -> account_id
+	webhookCh       chan webhookJob
+	webhookStarted  bool
+}
+
+type AccountSession struct {
+	mgr                    *Manager
+	initMu                 sync.Mutex
+	mu                     sync.RWMutex
+	id                     string
+	label                  string
+	tokenHash              string
+	jidStr                 string
+	deviceName             string
+	devicePlatform         string
+	pairClient             whatsmeow.PairClientType
+	client                 *whatsmeow.Client
+	status                 string
+	qrBase64               string
+	pairCode               string
+	lastError              string
+	webhookURL             string
+	internalWebhookEnabled bool
+	internalWebhookBuf     []WebhookPayload
+	groupListenMode        string
+	allowedGroups          map[string]struct{}
+	restartingQR           bool
+	permanentDisconnect    bool
+	downSince              time.Time
+	stopCh                 chan struct{}
+	stopOnce               sync.Once
+}
+
 func resolveDevicePlatform(raw string) (waCompanionReg.DeviceProps_PlatformType, whatsmeow.PairClientType, string) {
-	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	p := strings.ToUpper(strings.TrimSpace(raw))
+	switch p {
 	case "DESKTOP":
 		return waCompanionReg.DeviceProps_DESKTOP, whatsmeow.PairClientElectron, "DESKTOP"
 	case "FIREFOX":
@@ -130,276 +187,37 @@ func resolveDevicePlatform(raw string) (waCompanionReg.DeviceProps_PlatformType,
 	}
 }
 
-func main() {
-	apiKey := strings.TrimSpace(os.Getenv("API_KEY"))
-	if apiKey == "" {
-		log.Fatal("API_KEY wajib diisi (Basic Auth untuk melindungi semua endpoint). Server menolak start.")
-	}
-
-	if os.Getenv("RAILWAY_ENVIRONMENT") != "" && os.Getenv("RAILWAY_VOLUME_MOUNT_PATH") == "" {
-		log.Println("PERINGATAN: RAILWAY_VOLUME_MOUNT_PATH kosong! Pastikan Railway Volume terpasang di /data agar sesi tidak hilang saat redeploy.")
-	}
-
-	deviceName := envOr("DEVICE_NAME", "Chrome (Linux)")
-	platformType, pairClient, platformLabel := resolveDevicePlatform(os.Getenv("DEVICE_PLATFORM"))
-	store.SetOSInfo(deviceName, store.GetWAVersion())
-	store.DeviceProps.PlatformType = platformType.Enum()
-	log.Printf("Identitas perangkat: %q (platform: %s)", deviceName, platformLabel)
-
-	port := envOr("PORT", "8080")
-	dbPath := envOr("DB_PATH", defaultDBPath())
-
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		log.Fatalf("gagal membuat folder db: %v", err)
-	}
-
-	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)", dbPath)
-	dbLog := waLog.Stdout("DB", "WARN", true)
-	container, err := sqlstore.New(context.Background(), "sqlite", dsn, dbLog)
-	if err != nil {
-		log.Fatalf("gagal membuka sqlite sesi: %v", err)
-	}
-
-	historyTTLHours := defaultHistoryTTLHours
-	if rawTTL := strings.TrimSpace(os.Getenv("HISTORY_TTL_HOURS")); rawTTL != "" {
-		if n, err := strconv.Atoi(rawTTL); err == nil && n >= 0 {
-			historyTTLHours = n
-		} else {
-			log.Printf("HISTORY_TTL_HOURS=%q tidak valid, memakai default %d jam", rawTTL, defaultHistoryTTLHours)
-		}
-	}
-	var msgDB *sql.DB
-	historyTTL := time.Duration(historyTTLHours) * time.Hour
-	if historyTTL > 0 {
-		msgDBPath := filepath.Join(filepath.Dir(dbPath), "messages.db")
-		var err error
-		msgDB, err = openHistoryDB(msgDBPath)
-		if err != nil {
-			log.Printf("PERINGATAN: gagal membuka messages.db (%v); riwayat 7x24 jam dinonaktifkan", err)
-		} else {
-			defer msgDB.Close()
-			log.Printf("Riwayat teks aktif: %d jam (%s)", historyTTLHours, msgDBPath)
-		}
-	} else {
-		log.Println("Riwayat teks nonaktif (HISTORY_TTL_HOURS=0)")
-	}
-
-	webhookFile := filepath.Join(filepath.Dir(dbPath), "webhook.txt")
-	webhookURL := strings.TrimSpace(os.Getenv("WEBHOOK_URL"))
-	if webhookURL == "" {
-		if b, err := os.ReadFile(webhookFile); err == nil {
-			webhookURL = strings.TrimSpace(string(b))
-		}
-	}
-
-	groupFilterFile := filepath.Join(filepath.Dir(dbPath), "group_filter.json")
-	groupMode, allowedGroups := loadGroupFilter(groupFilterFile, os.Getenv("ALLOWED_GROUPS"))
-	log.Printf("Filter grup: mode=%s, jumlah_allowlist=%d", groupMode, len(allowedGroups))
-
-	internalWebhookFile := filepath.Join(filepath.Dir(dbPath), "webhook_internal.txt")
-	internalWebhookEnabled := false
-	if v := strings.TrimSpace(strings.ToLower(os.Getenv("WEBHOOK_INTERNAL"))); v != "" {
-		internalWebhookEnabled = v == "1" || v == "true" || v == "on" || v == "yes"
-	} else if b, err := os.ReadFile(internalWebhookFile); err == nil {
-		s := strings.TrimSpace(strings.ToLower(string(b)))
-		internalWebhookEnabled = s == "1" || s == "true" || s == "on"
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	gw := &Gateway{
-		appCtx:      ctx,
-		container:   container,
-		deviceName:  deviceName,
-		pairClient:  pairClient,
-		status:      "initializing",
-		webhookURL:             webhookURL,
-		webhookFile:            webhookFile,
-		internalWebhookEnabled: internalWebhookEnabled,
-		internalWebhookFile:    internalWebhookFile,
-		msgDB:                  msgDB,
-		historyTTL:             historyTTL,
-		groupFilterFile:        groupFilterFile,
-		groupListenMode:        groupMode,
-		allowedGroups:          allowedGroups,
-		httpClient:  &http.Client{Timeout: 10 * time.Second},
-	}
-
-	// Lazy: worker webhook hanya dijalankan bila webhook URL benar-benar diisi
-	if webhookURL != "" {
-		gw.ensureWebhookWorkers()
-		log.Printf("Webhook eksternal aktif: %s", webhookURL)
-	} else {
-		log.Println("Webhook eksternal nonaktif (URL kosong — worker tidak dijalankan)")
-	}
-	if internalWebhookEnabled {
-		log.Printf("Webhook internal aktif (buffer RAM maks %d pesan)", internalWebhookCap)
-	} else {
-		log.Println("Webhook internal nonaktif (default OFF untuk hemat RAM)")
-	}
-
-	if err := gw.initClient(ctx); err != nil {
-		log.Fatalf("gagal inisialisasi whatsmeow: %v", err)
-	}
-
-	go gw.watchdogLoop(ctx)
-	if msgDB != nil && historyTTL > 0 {
-		gw.pruneMessages()
-		go gw.historyPruneLoop(ctx)
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", gw.handleUI)
-	mux.HandleFunc("/doc", gw.handleDoc)
-	mux.HandleFunc("/status", gw.handleStatus)
-	mux.HandleFunc("/pair", gw.handlePair)
-	mux.HandleFunc("/webhook", gw.handleWebhook)
-	mux.HandleFunc("/webhook/internal", gw.handleInternalWebhook)
-	mux.HandleFunc("/webhook/internal/toggle", gw.handleInternalWebhookToggle)
-	mux.HandleFunc("/groups", gw.handleGroups)
-	mux.HandleFunc("/messages", gw.handleMessages)
-	mux.HandleFunc("/settings/groups", gw.handleGroupSettings)
-	mux.HandleFunc("/send", gw.handleSend)
-	mux.HandleFunc("/delete/everyone", gw.handleDeleteEveryone)
-	mux.HandleFunc("/delete/me", gw.handleDeleteMe)
-	mux.HandleFunc("/logout", gw.handleLogout)
-
-	srv := &http.Server{
-		Addr:              "0.0.0.0:" + port,
-		Handler:           authMiddleware(apiKey, mux),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	go func() {
-		log.Printf("wa-29dec26 berjalan di http://0.0.0.0:%s (db: %s)", port, dbPath)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("http server error: %v", err)
-		}
-	}()
-
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
-
-	log.Println("mematikan server dengan aman...")
-	cancel()
-	gw.mu.RLock()
-	cli := gw.client
-	gw.mu.RUnlock()
-	if cli != nil {
-		cli.Disconnect()
-	}
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shutdownCancel()
-	_ = srv.Shutdown(shutdownCtx)
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
 }
 
-func (g *Gateway) ensureWebhookWorkers() {
-	g.mu.Lock()
-	if g.webhookStarted {
-		g.mu.Unlock()
-		return
-	}
-	g.webhookCh = make(chan webhookJob, webhookQueueCap)
-	g.webhookStarted = true
-	ctx := g.appCtx
-	g.mu.Unlock()
-
-	for i := 0; i < webhookWorkers; i++ {
-		go g.webhookWorker(ctx)
-	}
+func generateToken(prefix string, nbytes int) string {
+	b := make([]byte, nbytes)
+	_, _ = rand.Read(b)
+	return prefix + hex.EncodeToString(b)
 }
 
-func openHistoryDB(path string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", path)
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
+func defaultDBPath() string {
+	if fi, err := os.Stat("/data"); err == nil && fi.IsDir() {
+		return "/data/session.db"
 	}
-	db.SetMaxOpenConns(1)
-	schema := `
-CREATE TABLE IF NOT EXISTS messages (
-	id TEXT PRIMARY KEY,
-	chat TEXT NOT NULL,
-	sender TEXT NOT NULL,
-	sender_name TEXT NOT NULL DEFAULT '',
-	from_me INTEGER NOT NULL DEFAULT 0,
-	is_group INTEGER NOT NULL DEFAULT 0,
-	text TEXT NOT NULL,
-	ts INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
-CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat, ts);
-`
-	if _, err := db.Exec(schema); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return db, nil
+	return "./session.db"
 }
 
-func (g *Gateway) saveMessage(m StoredMessage) {
-	if g.msgDB == nil || m.ID == "" || m.Text == "" {
-		return
+func envOr(k, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
 	}
-	fromMeInt := 0
-	if m.FromMe {
-		fromMeInt = 1
-	}
-	isGroupInt := 0
-	if m.IsGroup {
-		isGroupInt = 1
-	}
-	_, err := g.msgDB.Exec(
-		`INSERT OR REPLACE INTO messages (id, chat, sender, sender_name, from_me, is_group, text, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.Chat, m.Sender, m.SenderName, fromMeInt, isGroupInt, m.Text, m.Timestamp,
-	)
-	if err != nil {
-		log.Printf("gagal menyimpan riwayat pesan %s: %v", m.ID, err)
-	}
+	return fallback
 }
 
-func (g *Gateway) getMessage(id string) (StoredMessage, bool) {
-	var m StoredMessage
-	if g.msgDB == nil || id == "" {
-		return m, false
+func normalizePhone(raw string) string {
+	digits := nonDigits.ReplaceAllString(raw, "")
+	if strings.HasPrefix(digits, "0") {
+		digits = "62" + digits[1:]
 	}
-	var fromMeInt, isGroupInt int
-	err := g.msgDB.QueryRow(
-		`SELECT id, chat, sender, sender_name, from_me, is_group, text, ts FROM messages WHERE id = ?`,
-		id,
-	).Scan(&m.ID, &m.Chat, &m.Sender, &m.SenderName, &fromMeInt, &isGroupInt, &m.Text, &m.Timestamp)
-	if err != nil {
-		return m, false
-	}
-	m.FromMe = fromMeInt != 0
-	m.IsGroup = isGroupInt != 0
-	return m, true
-}
-
-func (g *Gateway) pruneMessages() {
-	if g.msgDB == nil || g.historyTTL <= 0 {
-		return
-	}
-	cutoff := time.Now().Add(-g.historyTTL).Unix()
-	_, err := g.msgDB.Exec(`DELETE FROM messages WHERE ts < ?`, cutoff)
-	if err != nil {
-		log.Printf("gagal membersihkan riwayat lama: %v", err)
-	}
-}
-
-func (g *Gateway) historyPruneLoop(ctx context.Context) {
-	ticker := time.NewTicker(historyPruneEvery)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			g.pruneMessages()
-		}
-	}
+	return digits
 }
 
 func normalizeGroupList(raw []string) []string {
@@ -430,56 +248,680 @@ func makeGroupSet(groups []string) map[string]struct{} {
 	return m
 }
 
-func loadGroupFilter(path, envVal string) (string, map[string]struct{}) {
+func parseGroupEnv(envVal string) (string, []string, bool) {
 	e := strings.TrimSpace(envVal)
-	if e != "" {
-		low := strings.ToLower(e)
-		switch low {
-		case "all":
-			return "all", make(map[string]struct{})
-		case "none":
-			return "none", make(map[string]struct{})
-		default:
-			groups := normalizeGroupList(strings.Split(e, ","))
-			return "allowlist", makeGroupSet(groups)
-		}
+	if e == "" {
+		return "", nil, false
 	}
-	if b, err := os.ReadFile(path); err == nil {
-		var cfg GroupFilterConfig
-		if err := json.Unmarshal(b, &cfg); err == nil {
-			mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
-			if mode != "all" && mode != "allowlist" && mode != "none" {
-				mode = "all"
-			}
-			groups := normalizeGroupList(cfg.Groups)
-			return mode, makeGroupSet(groups)
-		}
+	switch strings.ToLower(e) {
+	case "all":
+		return "all", nil, true
+	case "none":
+		return "none", nil, true
+	default:
+		return "allowlist", normalizeGroupList(strings.Split(e, ",")), true
 	}
-	return "all", make(map[string]struct{})
 }
 
-func (g *Gateway) isGroupAllowed(chat types.JID) bool {
-	jidStr := chat.ToNonAD().String()
-	g.mu.RLock()
-	mode := g.groupListenMode
-	_, ok := g.allowedGroups[jidStr]
-	g.mu.RUnlock()
-	switch mode {
-	case "none":
-		return false
-	case "allowlist":
-		return ok
-	default:
+func parseBoolEnv(raw string) (bool, bool) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return false, false
+	}
+	return v == "1" || v == "true" || v == "on" || v == "yes", true
+}
+
+func main() {
+	masterKey := strings.TrimSpace(os.Getenv("MASTER_API_KEY"))
+	if masterKey == "" {
+		masterKey = strings.TrimSpace(os.Getenv("API_KEY"))
+	}
+	if masterKey == "" {
+		log.Fatal("MASTER_API_KEY atau API_KEY wajib diisi di environment variable sebelum server dijalankan")
+	}
+
+	port := envOr("PORT", "8080")
+	dbPath := envOr("DB_PATH", defaultDBPath())
+	dataDir := filepath.Dir(dbPath)
+	if dbPath == "/data/session.db" {
+		if _, err := os.Stat("/data"); err != nil {
+			log.Println("PERINGATAN: folder /data tidak ditemukan — sesi dapat hilang saat redeploy")
+		}
+	} else if !strings.HasPrefix(dbPath, "/data/") && os.Getenv("RAILWAY_ENVIRONMENT") != "" {
+		log.Printf("PERINGATAN: DB_PATH=%s berada di luar /data — pastikan mengarah ke Railway Volume", dbPath)
+	}
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		log.Fatalf("gagal membuat folder DB (%s): %v", dataDir, err)
+	}
+
+	maxAccounts := defaultMaxAccounts
+	if rawMax := strings.TrimSpace(os.Getenv("MAX_ACCOUNTS")); rawMax != "" {
+		if n, err := strconv.Atoi(rawMax); err == nil && n > 0 {
+			maxAccounts = n
+		}
+	}
+
+	deviceName := envOr("DEVICE_NAME", "Chrome (Linux)")
+	devicePlatEnum, _, devicePlatName := resolveDevicePlatform(os.Getenv("DEVICE_PLATFORM"))
+	store.SetOSInfo(deviceName, [3]uint32{1, 0, 0})
+	store.DeviceProps.PlatformType = devicePlatEnum.Enum()
+	log.Printf("Default identitas perangkat: %q (platform: %s)", deviceName, devicePlatName)
+
+	// Open whatsmeow single SQLite container
+	dsn := fmt.Sprintf("file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)", dbPath)
+	dbLog := waLog.Stdout("DB", "WARN", true)
+	container, err := sqlstore.New(context.Background(), "sqlite", dsn, dbLog)
+	if err != nil {
+		log.Fatalf("gagal membuka sqlite sesi: %v", err)
+	}
+
+	// Open account registry DB (meta.db)
+	metaDBPath := filepath.Join(dataDir, "meta.db")
+	metaDB, err := openMetaDB(metaDBPath)
+	if err != nil {
+		log.Fatalf("gagal membuka meta.db: %v", err)
+	}
+	defer metaDB.Close()
+
+	// Open optional 7x24h text message history DB (messages.db)
+	historyTTLHours := defaultHistoryTTLHours
+	if rawTTL := strings.TrimSpace(os.Getenv("HISTORY_TTL_HOURS")); rawTTL != "" {
+		if n, err := strconv.Atoi(rawTTL); err == nil && n >= 0 {
+			historyTTLHours = n
+		} else {
+			log.Printf("HISTORY_TTL_HOURS=%q tidak valid, memakai default %d jam", rawTTL, defaultHistoryTTLHours)
+		}
+	}
+	var msgDB *sql.DB
+	historyTTL := time.Duration(historyTTLHours) * time.Hour
+	if historyTTL > 0 {
+		msgDBPath := filepath.Join(dataDir, "messages.db")
+		msgDB, err = openHistoryDB(msgDBPath)
+		if err != nil {
+			log.Printf("PERINGATAN: gagal membuka messages.db (%v); riwayat teks dinonaktifkan", err)
+		} else {
+			defer msgDB.Close()
+			log.Printf("Riwayat teks aktif: %d jam (%s)", historyTTLHours, msgDBPath)
+		}
+	} else {
+		log.Println("Riwayat teks nonaktif (HISTORY_TTL_HOURS=0)")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	secretSum := sha256.Sum256([]byte("wa-session-cookie-v1:" + masterKey))
+	mgr := &Manager{
+		appCtx:         ctx,
+		masterKey:      masterKey,
+		cookieSecret:   secretSum[:],
+		maxAccounts:    maxAccounts,
+		defaultDevName: deviceName,
+		defaultDevPlat: devicePlatName,
+		container:      container,
+		metaDB:         metaDB,
+		msgDB:          msgDB,
+		historyTTL:     historyTTL,
+		httpClient:     &http.Client{Timeout: 10 * time.Second},
+		sessions:       make(map[string]*AccountSession),
+		tokenToAccount: make(map[string]string),
+	}
+
+	if err := mgr.loadOrMigrateAccounts(dataDir); err != nil {
+		log.Fatalf("gagal memuat daftar akun: %v", err)
+	}
+
+	if msgDB != nil && historyTTL > 0 {
+		mgr.pruneMessages()
+		go mgr.historyPruneLoop(ctx)
+	}
+
+	// Start all loaded accounts with small stagger to avoid connection burst
+	mgr.mu.RLock()
+	ids := make([]string, 0, len(mgr.sessions))
+	for id := range mgr.sessions {
+		ids = append(ids, id)
+	}
+	mgr.mu.RUnlock()
+	sort.Strings(ids)
+	for i, id := range ids {
+		sess := mgr.getSession(id)
+		if sess == nil {
+			continue
+		}
+		if sess.webhookURL != "" {
+			mgr.ensureWebhookWorkers()
+		}
+		if i > 0 {
+			time.Sleep(400 * time.Millisecond)
+		}
+		if err := sess.initClient(ctx); err != nil {
+			log.Printf("[%s] gagal inisialisasi whatsmeow: %v", id, err)
+		}
+		go sess.watchdogLoop(ctx)
+	}
+
+	mux := http.NewServeMux()
+	// Public UI & auth routes (in-page login, zero browser Basic Auth popup)
+	mux.HandleFunc("/", mgr.handleUI)
+	mux.HandleFunc("/doc", mgr.handleDoc)
+	mux.HandleFunc("/auth/login", mgr.handleAuthLogin)
+	mux.HandleFunc("/auth/logout", mgr.handleAuthLogout)
+	mux.HandleFunc("/auth/check", mgr.handleAuthCheck)
+
+	// Protected API routes
+	api := http.NewServeMux()
+	api.HandleFunc("/accounts", mgr.handleAccounts)
+	api.HandleFunc("/accounts/token", mgr.handleAccountTokenRotate)
+	api.HandleFunc("/status", mgr.handleStatus)
+	api.HandleFunc("/pair", mgr.handlePair)
+	api.HandleFunc("/webhook", mgr.handleWebhook)
+	api.HandleFunc("/webhook/internal", mgr.handleInternalWebhook)
+	api.HandleFunc("/webhook/internal/toggle", mgr.handleInternalWebhookToggle)
+	api.HandleFunc("/settings/groups", mgr.handleGroupSettings)
+	api.HandleFunc("/groups", mgr.handleGroups)
+	api.HandleFunc("/messages", mgr.handleMessages)
+	api.HandleFunc("/send", mgr.handleSend)
+	api.HandleFunc("/delete/everyone", mgr.handleDeleteEveryone)
+	api.HandleFunc("/delete/me", mgr.handleDeleteMe)
+	api.HandleFunc("/logout", mgr.handleLogout)
+
+	protected := mgr.authMiddleware(api)
+	for _, p := range []string{
+		"/accounts", "/accounts/token", "/status", "/pair",
+		"/webhook", "/webhook/internal", "/webhook/internal/toggle",
+		"/settings/groups", "/groups", "/messages",
+		"/send", "/delete/everyone", "/delete/me", "/logout",
+	} {
+		mux.Handle(p, protected)
+	}
+
+	srv := &http.Server{
+		Addr:              "0.0.0.0:" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		<-sigCh
+		log.Println("Menerima sinyal shutdown, menutup koneksi WA & HTTP...")
+		cancel()
+		mgr.disconnectAll()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	log.Printf("WA Gateway Multi-Account berjalan di http://0.0.0.0:%s (akun aktif: %d/%d)", port, len(ids), maxAccounts)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("HTTP server error: %v", err)
+	}
+}
+
+// ---------- Persistence: meta.db & messages.db ----------
+
+func openMetaDB(path string) (*sql.DB, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	schema := `
+CREATE TABLE IF NOT EXISTS accounts (
+	id TEXT PRIMARY KEY,
+	label TEXT NOT NULL DEFAULT '',
+	token_hash TEXT NOT NULL DEFAULT '',
+	jid TEXT NOT NULL DEFAULT '',
+	device_name TEXT NOT NULL DEFAULT '',
+	device_platform TEXT NOT NULL DEFAULT '',
+	webhook_url TEXT NOT NULL DEFAULT '',
+	webhook_internal INTEGER NOT NULL DEFAULT 0,
+	group_mode TEXT NOT NULL DEFAULT 'all',
+	allowed_groups TEXT NOT NULL DEFAULT '[]',
+	created_at INTEGER NOT NULL
+);
+`
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func (m *Manager) upsertAccount(rec AccountRecord) error {
+	groupsJSON, _ := json.Marshal(normalizeGroupList(rec.AllowedGroups))
+	internalInt := 0
+	if rec.WebhookInternal {
+		internalInt = 1
+	}
+	_, err := m.metaDB.Exec(`
+INSERT INTO accounts (id, label, token_hash, jid, device_name, device_platform, webhook_url, webhook_internal, group_mode, allowed_groups, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	label=excluded.label,
+	token_hash=excluded.token_hash,
+	jid=excluded.jid,
+	device_name=excluded.device_name,
+	device_platform=excluded.device_platform,
+	webhook_url=excluded.webhook_url,
+	webhook_internal=excluded.webhook_internal,
+	group_mode=excluded.group_mode,
+	allowed_groups=excluded.allowed_groups
+`, rec.ID, rec.Label, rec.TokenHash, rec.JID, rec.DeviceName, rec.DevicePlatform,
+		rec.WebhookURL, internalInt, rec.GroupMode, string(groupsJSON), rec.CreatedAt)
+	return err
+}
+
+func (m *Manager) loadOrMigrateAccounts(dataDir string) error {
+	rows, err := m.metaDB.Query(`SELECT id, label, token_hash, jid, device_name, device_platform, webhook_url, webhook_internal, group_mode, allowed_groups, created_at FROM accounts ORDER BY created_at ASC`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	var loaded []AccountRecord
+	for rows.Next() {
+		var r AccountRecord
+		var internalInt int
+		var groupsJSON string
+		if err := rows.Scan(&r.ID, &r.Label, &r.TokenHash, &r.JID, &r.DeviceName, &r.DevicePlatform, &r.WebhookURL, &internalInt, &r.GroupMode, &groupsJSON, &r.CreatedAt); err != nil {
+			return err
+		}
+		r.WebhookInternal = internalInt != 0
+		_ = json.Unmarshal([]byte(groupsJSON), &r.AllowedGroups)
+		if r.GroupMode != "all" && r.GroupMode != "allowlist" && r.GroupMode != "none" {
+			r.GroupMode = "all"
+		}
+		loaded = append(loaded, r)
+	}
+
+	// Automatic legacy single-account migration
+	if len(loaded) == 0 {
+		rec := AccountRecord{
+			ID:             "default",
+			Label:          "Akun Utama",
+			DeviceName:     m.defaultDevName,
+			DevicePlatform: m.defaultDevPlat,
+			GroupMode:      "all",
+			AllowedGroups:  []string{},
+			CreatedAt:      time.Now().Unix(),
+		}
+		if devs, err := m.container.GetAllDevices(context.Background()); err == nil && len(devs) > 0 && devs[0].ID != nil {
+			rec.JID = devs[0].ID.ToNonAD().String()
+			log.Printf("Migrasi otomatis sesi lama ke akun 'default' (%s)", rec.JID)
+		}
+		if b, err := os.ReadFile(filepath.Join(dataDir, "webhook.txt")); err == nil {
+			rec.WebhookURL = strings.TrimSpace(string(b))
+		}
+		if b, err := os.ReadFile(filepath.Join(dataDir, "webhook_internal.txt")); err == nil {
+			s := strings.ToLower(strings.TrimSpace(string(b)))
+			rec.WebhookInternal = s == "1" || s == "true" || s == "on"
+		}
+		if b, err := os.ReadFile(filepath.Join(dataDir, "group_filter.json")); err == nil {
+			var cfg GroupFilterConfig
+			if json.Unmarshal(b, &cfg) == nil {
+				if cfg.Mode == "all" || cfg.Mode == "allowlist" || cfg.Mode == "none" {
+					rec.GroupMode = cfg.Mode
+				}
+				rec.AllowedGroups = normalizeGroupList(cfg.Groups)
+			}
+		}
+		if err := m.upsertAccount(rec); err != nil {
+			return err
+		}
+		loaded = append(loaded, rec)
+	}
+
+	// Env overrides apply to "default" account if set (preserves Railway variable behavior)
+	envWebhook := strings.TrimSpace(os.Getenv("WEBHOOK_URL"))
+	envInternal, hasEnvInternal := parseBoolEnv(os.Getenv("WEBHOOK_INTERNAL"))
+	envGrpMode, envGrpList, hasEnvGrp := parseGroupEnv(os.Getenv("ALLOWED_GROUPS"))
+
+	for _, rec := range loaded {
+		if rec.ID == "default" {
+			if envWebhook != "" {
+				rec.WebhookURL = envWebhook
+			}
+			if hasEnvInternal {
+				rec.WebhookInternal = envInternal
+			}
+			if hasEnvGrp {
+				rec.GroupMode = envGrpMode
+				rec.AllowedGroups = envGrpList
+			}
+		}
+		if rec.DeviceName == "" {
+			rec.DeviceName = m.defaultDevName
+		}
+		if rec.DevicePlatform == "" {
+			rec.DevicePlatform = m.defaultDevPlat
+		}
+		_, pairCli, platName := resolveDevicePlatform(rec.DevicePlatform)
+		sess := &AccountSession{
+			mgr:                    m,
+			id:                     rec.ID,
+			label:                  rec.Label,
+			tokenHash:              rec.TokenHash,
+			jidStr:                 rec.JID,
+			deviceName:             rec.DeviceName,
+			devicePlatform:         platName,
+			pairClient:             pairCli,
+			status:                 "initializing",
+			webhookURL:             rec.WebhookURL,
+			internalWebhookEnabled: rec.WebhookInternal,
+			groupListenMode:        rec.GroupMode,
+			allowedGroups:          makeGroupSet(normalizeGroupList(rec.AllowedGroups)),
+			stopCh:                 make(chan struct{}),
+		}
+		m.sessions[rec.ID] = sess
+		if rec.TokenHash != "" {
+			m.tokenToAccount[rec.TokenHash] = rec.ID
+		}
+	}
+	return nil
+}
+
+func (s *AccountSession) persist() {
+	s.mu.RLock()
+	groups := make([]string, 0, len(s.allowedGroups))
+	for g := range s.allowedGroups {
+		groups = append(groups, g)
+	}
+	rec := AccountRecord{
+		ID:              s.id,
+		Label:           s.label,
+		TokenHash:       s.tokenHash,
+		JID:             s.jidStr,
+		DeviceName:      s.deviceName,
+		DevicePlatform:  s.devicePlatform,
+		WebhookURL:      s.webhookURL,
+		WebhookInternal: s.internalWebhookEnabled,
+		GroupMode:       s.groupListenMode,
+		AllowedGroups:   groups,
+		CreatedAt:       time.Now().Unix(),
+	}
+	s.mu.RUnlock()
+	if err := s.mgr.upsertAccount(rec); err != nil {
+		log.Printf("[%s] gagal menyimpan metadata akun: %v", s.id, err)
+	}
+}
+
+func openHistoryDB(path string) (*sql.DB, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	schema := `
+CREATE TABLE IF NOT EXISTS messages (
+	id TEXT NOT NULL,
+	account_id TEXT NOT NULL DEFAULT 'default',
+	chat TEXT NOT NULL,
+	sender TEXT NOT NULL,
+	sender_name TEXT NOT NULL DEFAULT '',
+	from_me INTEGER NOT NULL DEFAULT 0,
+	is_group INTEGER NOT NULL DEFAULT 0,
+	text TEXT NOT NULL,
+	ts INTEGER NOT NULL,
+	PRIMARY KEY (account_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
+CREATE INDEX IF NOT EXISTS idx_messages_acct_chat_ts ON messages(account_id, chat, ts);
+`
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	// Safe migration for older single-account messages.db without account_id column
+	var hasAcctCol bool
+	rows, err := db.Query(`PRAGMA table_info(messages)`)
+	if err == nil {
+		for rows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull int
+			var dflt sql.NullString
+			var pk int
+			if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil && name == "account_id" {
+				hasAcctCol = true
+			}
+		}
+		rows.Close()
+	}
+	if !hasAcctCol {
+		_, _ = db.Exec(`ALTER TABLE messages ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default'`)
+		_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_acct_chat_ts ON messages(account_id, chat, ts)`)
+	}
+	return db, nil
+}
+
+func (m *Manager) saveMessage(msg StoredMessage) {
+	if m.msgDB == nil || msg.ID == "" || msg.Text == "" {
+		return
+	}
+	if msg.AccountID == "" {
+		msg.AccountID = "default"
+	}
+	fromMeInt := 0
+	if msg.FromMe {
+		fromMeInt = 1
+	}
+	isGroupInt := 0
+	if msg.IsGroup {
+		isGroupInt = 1
+	}
+	_, err := m.msgDB.Exec(
+		`INSERT OR REPLACE INTO messages (account_id, id, chat, sender, sender_name, from_me, is_group, text, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.AccountID, msg.ID, msg.Chat, msg.Sender, msg.SenderName, fromMeInt, isGroupInt, msg.Text, msg.Timestamp,
+	)
+	if err != nil {
+		log.Printf("[%s] gagal menyimpan riwayat pesan %s: %v", msg.AccountID, msg.ID, err)
+	}
+}
+
+func (m *Manager) getMessage(accountID, id string) (StoredMessage, bool) {
+	var msg StoredMessage
+	if m.msgDB == nil || id == "" {
+		return msg, false
+	}
+	var fromMeInt, isGroupInt int
+	err := m.msgDB.QueryRow(
+		`SELECT account_id, id, chat, sender, sender_name, from_me, is_group, text, ts FROM messages WHERE account_id = ? AND id = ?`,
+		accountID, id,
+	).Scan(&msg.AccountID, &msg.ID, &msg.Chat, &msg.Sender, &msg.SenderName, &fromMeInt, &isGroupInt, &msg.Text, &msg.Timestamp)
+	if err != nil {
+		return msg, false
+	}
+	msg.FromMe = fromMeInt != 0
+	msg.IsGroup = isGroupInt != 0
+	return msg, true
+}
+
+func (m *Manager) pruneMessages() {
+	if m.msgDB == nil || m.historyTTL <= 0 {
+		return
+	}
+	cutoff := time.Now().Add(-m.historyTTL).Unix()
+	if _, err := m.msgDB.Exec(`DELETE FROM messages WHERE ts < ?`, cutoff); err != nil {
+		log.Printf("gagal membersihkan riwayat lama: %v", err)
+	}
+}
+
+func (m *Manager) historyPruneLoop(ctx context.Context) {
+	ticker := time.NewTicker(historyPruneEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.pruneMessages()
+		}
+	}
+}
+
+// ---------- Auth (In-Page Cookie, Bearer, Legacy Basic — NO browser popup) ----------
+
+func (m *Manager) signCookie(role, acctID string) string {
+	exp := time.Now().Add(sessionCookieTTL).Unix()
+	data := fmt.Sprintf("%s|%s|%d", role, acctID, exp)
+	mac := hmac.New(sha256.New, m.cookieSecret)
+	mac.Write([]byte(data))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	return base64.RawURLEncoding.EncodeToString([]byte(data + "|" + sig))
+}
+
+func (m *Manager) verifyCookie(val string) (AuthInfo, bool) {
+	raw, err := base64.RawURLEncoding.DecodeString(val)
+	if err != nil {
+		return AuthInfo{}, false
+	}
+	parts := strings.Split(string(raw), "|")
+	if len(parts) != 4 {
+		return AuthInfo{}, false
+	}
+	role, acctID, expStr, sig := parts[0], parts[1], parts[2], parts[3]
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || time.Now().Unix() > exp {
+		return AuthInfo{}, false
+	}
+	data := role + "|" + acctID + "|" + expStr
+	mac := hmac.New(sha256.New, m.cookieSecret)
+	mac.Write([]byte(data))
+	expected := hex.EncodeToString(mac.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) != 1 {
+		return AuthInfo{}, false
+	}
+	if role == "master" {
+		return AuthInfo{IsMaster: true}, true
+	}
+	if role == "account" && acctID != "" && m.getSession(acctID) != nil {
+		return AuthInfo{IsMaster: false, AccountID: acctID}, true
+	}
+	return AuthInfo{}, false
+}
+
+func (m *Manager) resolveToken(key string) (AuthInfo, bool) {
+	if key == "" {
+		return AuthInfo{}, false
+	}
+	if subtle.ConstantTimeCompare([]byte(key), []byte(m.masterKey)) == 1 {
+		return AuthInfo{IsMaster: true}, true
+	}
+	h := hashToken(key)
+	m.mu.RLock()
+	acctID, ok := m.tokenToAccount[h]
+	m.mu.RUnlock()
+	if ok && m.getSession(acctID) != nil {
+		return AuthInfo{IsMaster: false, AccountID: acctID}, true
+	}
+	return AuthInfo{}, false
+}
+
+func (m *Manager) authenticateRequest(r *http.Request) (AuthInfo, bool) {
+	// 1. Authorization: Bearer <token>
+	if ah := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(ah), "bearer ") {
+		tok := strings.TrimSpace(ah[7:])
+		if info, ok := m.resolveToken(tok); ok {
+			return info, true
+		}
+	}
+	// 2. Session cookie (from in-page login, no popup!)
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		if info, ok := m.verifyCookie(c.Value); ok {
+			return info, true
+		}
+	}
+	// 3. Legacy HTTP Basic Auth password (compatibility for existing curl/scripts)
+	if _, pass, ok := r.BasicAuth(); ok && pass != "" {
+		if info, valid := m.resolveToken(pass); valid {
+			return info, true
+		}
+	}
+	return AuthInfo{}, false
+}
+
+func (m *Manager) isRequestSecure(r *http.Request) bool {
+	if r.TLS != nil {
 		return true
 	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
-func authMiddleware(key string, next http.Handler) http.Handler {
+func (m *Manager) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	var req struct {
+		Key string `json:"key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
+		return
+	}
+	info, ok := m.resolveToken(strings.TrimSpace(req.Key))
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "API Key / token tidak valid"})
+		return
+	}
+	role := "account"
+	if info.IsMaster {
+		role = "master"
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    m.signCookie(role, info.AccountID),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   m.isRequestSecure(r),
+		MaxAge:   int(sessionCookieTTL / time.Second),
+	})
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":         true,
+		"is_master":  info.IsMaster,
+		"account_id": info.AccountID,
+	})
+}
+
+func (m *Manager) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   m.isRequestSecure(r),
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (m *Manager) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
+	info, ok := m.authenticateRequest(r)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]interface{}{"authenticated": false})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"authenticated": true,
+		"is_master":     info.IsMaster,
+		"account_id":    info.AccountID,
+	})
+}
+
+func (m *Manager) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, p, _ := r.BasicAuth()
-		if subtle.ConstantTimeCompare([]byte(p), []byte(key)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="wa"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		info, ok := m.authenticateRequest(r)
+		if !ok {
+			// Deliberately NO WWW-Authenticate header so browsers never show a native popup
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
 		if r.Method == http.MethodPost {
@@ -491,286 +933,427 @@ func authMiddleware(key string, next http.Handler) http.Handler {
 				return
 			}
 		}
-		next.ServeHTTP(w, r)
+		if !info.IsMaster {
+			// Account token is locked to its own account
+		} else {
+			acct := strings.TrimSpace(r.Header.Get("X-Account-ID"))
+			if acct == "" {
+				acct = strings.TrimSpace(r.URL.Query().Get("account_id"))
+			}
+			info.AccountID = acct
+		}
+		ctx := context.WithValue(r.Context(), ctxAuthKey, info)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-func defaultDBPath() string {
-	if fi, err := os.Stat("/data"); err == nil && fi.IsDir() {
-		return "/data/session.db"
-	}
-	return "./session.db"
-}
-
-func envOr(k, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+func getAuth(r *http.Request) AuthInfo {
+	if v, ok := r.Context().Value(ctxAuthKey).(AuthInfo); ok {
 		return v
 	}
-	return fallback
+	return AuthInfo{}
 }
 
-func normalizePhone(raw string) string {
-	digits := nonDigits.ReplaceAllString(raw, "")
-	if strings.HasPrefix(digits, "0") {
-		digits = "62" + digits[1:]
-	}
-	return digits
+func (m *Manager) getSession(id string) *AccountSession {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.sessions[id]
 }
 
-func (g *Gateway) initClient(ctx context.Context) error {
-	g.initMu.Lock()
-	defer g.initMu.Unlock()
-
-	deviceStore, err := g.container.GetFirstDevice(ctx)
-	if err != nil {
-		return err
+func (m *Manager) resolveSession(r *http.Request) (*AccountSession, error) {
+	info := getAuth(r)
+	if !info.IsMaster {
+		sess := m.getSession(info.AccountID)
+		if sess == nil {
+			return nil, fmt.Errorf("akun %q tidak ditemukan", info.AccountID)
+		}
+		return sess, nil
 	}
-
-	cli := whatsmeow.NewClient(deviceStore, waLog.Stdout("WA", "WARN", true))
-	cli.InitialAutoReconnect = true
-	cli.ManualHistorySyncDownload = true
-	cli.AddEventHandler(g.handleEvent)
-
-	g.mu.Lock()
-	oldCli := g.client
-	g.client = cli
-	g.qrBase64 = ""
-	g.pairCode = ""
-	g.lastError = ""
-	g.restartingQR = false
-	g.permanentDisconnect = false
-	g.downSince = time.Time{}
-	g.mu.Unlock()
-
-	if oldCli != nil {
-		oldCli.Disconnect()
+	id := info.AccountID
+	if id == "" {
+		if s := m.getSession("default"); s != nil {
+			return s, nil
+		}
+		m.mu.RLock()
+		for _, s := range m.sessions {
+			m.mu.RUnlock()
+			return s, nil
+		}
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("belum ada akun terdaftar")
 	}
-
-	if cli.Store.ID == nil {
-		g.setStatus("pairing")
-		go g.startQRFlow(cli)
-	} else {
-		g.setStatus("connecting")
-		go func() {
-			if err := cli.Connect(); err != nil {
-				log.Printf("gagal connect saat startup (InitialAutoReconnect aktif): %v", err)
-				g.setError("gagal connect: " + err.Error())
-				g.setStatus("reconnecting")
-			}
-		}()
+	sess := m.getSession(id)
+	if sess == nil {
+		return nil, fmt.Errorf("akun %q tidak ditemukan", id)
 	}
-	return nil
+	return sess, nil
 }
 
-func (g *Gateway) watchdogLoop(ctx context.Context) {
-	ticker := time.NewTicker(watchdogEvery)
-	defer ticker.Stop()
+// ---------- Webhook Worker Pool (Shared, Lazy) ----------
 
+func (m *Manager) ensureWebhookWorkers() {
+	m.mu.Lock()
+	if m.webhookStarted {
+		m.mu.Unlock()
+		return
+	}
+	m.webhookCh = make(chan webhookJob, webhookQueueCap)
+	m.webhookStarted = true
+	ctx := m.appCtx
+	m.mu.Unlock()
+	for i := 0; i < webhookWorkers; i++ {
+		go m.webhookWorker(ctx)
+	}
+}
+
+func (m *Manager) webhookWorker(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case job := <-m.webhookCh:
+			m.deliverWebhook(job.url, job.payload)
+		}
+	}
+}
+
+func (m *Manager) deliverWebhook(url string, payload WebhookPayload) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	delays := []time.Duration{0, 2 * time.Second, 5 * time.Second}
+	var lastErr error
+	for attempt, d := range delays {
+		if d > 0 {
+			time.Sleep(d)
+		}
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			log.Printf("[%s] webhook request error: %v", payload.AccountID, err)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := m.httpClient.Do(req)
+		if err != nil {
+			lastErr = err
+			log.Printf("[%s] webhook percobaan %d gagal (%s): %v", payload.AccountID, attempt+1, payload.ID, err)
+			continue
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return
+		}
+		lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+		log.Printf("[%s] webhook percobaan %d status non-2xx (%s): %d", payload.AccountID, attempt+1, payload.ID, resp.StatusCode)
+	}
+	log.Printf("[%s] webhook gagal permanen (%s): %v", payload.AccountID, payload.ID, lastErr)
+}
+
+func (m *Manager) disconnectAll() {
+	m.mu.RLock()
+	list := make([]*AccountSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		list = append(list, s)
+	}
+	m.mu.RUnlock()
+	for _, s := range list {
+		s.stopOnce.Do(func() { close(s.stopCh) })
+		s.mu.RLock()
+		cli := s.client
+		s.mu.RUnlock()
+		if cli != nil {
+			cli.Disconnect()
+		}
+	}
+}
+
+// ---------- AccountSession Lifecycle ----------
+
+func (s *AccountSession) currentJID() string {
+	s.mu.RLock()
+	cli := s.client
+	saved := s.jidStr
+	s.mu.RUnlock()
+	if cli != nil && cli.Store != nil && cli.Store.ID != nil {
+		return cli.Store.ID.ToNonAD().String()
+	}
+	return saved
+}
+
+func (s *AccountSession) initClient(ctx context.Context) error {
+	s.initMu.Lock()
+	defer s.initMu.Unlock()
+
+	var dev *store.Device
+	var err error
+	s.mu.RLock()
+	jidStr := s.jidStr
+	s.mu.RUnlock()
+
+	if jidStr != "" {
+		if parsed, perr := types.ParseJID(jidStr); perr == nil {
+			dev, err = s.mgr.container.GetDevice(ctx, parsed)
+		}
+	}
+	if dev == nil {
+		if s.id == "default" && jidStr == "" {
+			dev, err = s.mgr.container.GetFirstDevice(ctx)
+		} else {
+			dev = s.mgr.container.NewDevice()
+		}
+	}
+	if err != nil {
+		return err
+	}
+
+	cliLog := waLog.Stdout("WA:"+s.id, "WARN", true)
+	cli := whatsmeow.NewClient(dev, cliLog)
+	cli.InitialAutoReconnect = true
+	cli.ManualHistorySyncDownload = true
+	cli.AddEventHandler(s.handleEvent)
+
+	s.mu.Lock()
+	s.client = cli
+	s.qrBase64 = ""
+	s.pairCode = ""
+	s.lastError = ""
+	s.permanentDisconnect = false
+	s.downSince = time.Time{}
+	if cli.Store.ID != nil {
+		s.jidStr = cli.Store.ID.ToNonAD().String()
+	}
+	s.mu.Unlock()
+
+	if cli.Store.ID == nil {
+		s.startQRFlow(cli)
+		return cli.Connect()
+	}
+
+	s.setStatus("connecting")
+	if err := cli.Connect(); err != nil {
+		s.setError(err.Error())
+		return err
+	}
+	return nil
+}
+
+func (s *AccountSession) watchdogLoop(ctx context.Context) {
+	ticker := time.NewTicker(watchdogEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.stopCh:
+			return
 		case <-ticker.C:
-			g.mu.Lock()
-			cli := g.client
-			perm := g.permanentDisconnect
-			hasSession := cli != nil && cli.Store != nil && cli.Store.ID != nil
-			loggedIn := cli != nil && cli.IsLoggedIn()
+			s.mu.RLock()
+			cli := s.client
+			perm := s.permanentDisconnect
+			downSince := s.downSince
+			s.mu.RUnlock()
 
-			if !hasSession || loggedIn || perm {
-				g.downSince = time.Time{}
-				g.mu.Unlock()
+			if cli == nil || cli.Store.ID == nil || perm {
 				continue
 			}
-
-			if g.downSince.IsZero() {
-				g.downSince = time.Now()
-				g.mu.Unlock()
-				continue
-			}
-
-			elapsed := time.Since(g.downSince)
-			if elapsed >= watchdogAfter {
-				g.downSince = time.Now()
-				g.status = "reconnecting"
-				g.mu.Unlock()
-				log.Printf("watchdog: sesi belum login selama %s, mencoba reconnect ulang...", elapsed.Round(time.Second))
-				cli.Disconnect()
-				if err := cli.Connect(); err != nil {
-					log.Printf("watchdog reconnect gagal: %v", err)
-					g.setError("watchdog reconnect gagal: " + err.Error())
+			if cli.IsLoggedIn() {
+				if !downSince.IsZero() {
+					s.mu.Lock()
+					s.downSince = time.Time{}
+					s.mu.Unlock()
 				}
 				continue
 			}
-			g.mu.Unlock()
-		}
-	}
-}
-
-func (g *Gateway) scheduleQRRestart(cli *whatsmeow.Client, delay time.Duration, errMsg string) {
-	g.mu.Lock()
-	shouldRestart := g.client == cli && (cli.Store == nil || cli.Store.ID == nil) && !g.restartingQR
-	if shouldRestart {
-		g.qrBase64 = ""
-		g.pairCode = ""
-		g.restartingQR = true
-		if errMsg != "" {
-			g.lastError = errMsg
-		}
-	}
-	g.mu.Unlock()
-
-	if !shouldRestart {
-		return
-	}
-
-	cli.Disconnect()
-	time.Sleep(delay)
-
-	if err := g.initClient(context.Background()); err != nil {
-		log.Printf("gagal restart QR flow: %v", err)
-		g.setError("gagal restart QR flow: " + err.Error())
-		go func() {
-			time.Sleep(5 * time.Second)
-			g.mu.Lock()
-			if g.client == cli {
-				g.restartingQR = false
-			}
-			g.mu.Unlock()
-			g.scheduleQRRestart(cli, 2*time.Second, "")
-		}()
-	}
-}
-
-func (g *Gateway) startQRFlow(cli *whatsmeow.Client) {
-	qrChan, err := cli.GetQRChannel(context.Background())
-	if err != nil {
-		g.scheduleQRRestart(cli, 5*time.Second, "gagal membuka QR channel: "+err.Error())
-		return
-	}
-	if err := cli.Connect(); err != nil {
-		g.scheduleQRRestart(cli, 5*time.Second, "gagal connect saat pairing: "+err.Error())
-		return
-	}
-
-	for evt := range qrChan {
-		switch evt.Event {
-		case "code":
-			png, err := qrcode.Encode(evt.Code, qrcode.Medium, 280)
-			if err != nil {
+			if downSince.IsZero() {
+				s.mu.Lock()
+				s.downSince = time.Now()
+				s.mu.Unlock()
 				continue
 			}
-			g.mu.Lock()
-			if g.client == cli && g.status != "connected" {
-				g.qrBase64 = base64.StdEncoding.EncodeToString(png)
-				g.status = "pairing"
-				g.lastError = ""
+			if time.Since(downSince) >= watchdogAfter {
+				log.Printf("[%s] watchdog: mencoba reconnect ulang...", s.id)
+				s.setStatus("reconnecting")
+				if err := cli.Connect(); err != nil {
+					log.Printf("[%s] watchdog reconnect gagal: %v", s.id, err)
+				}
+				s.mu.Lock()
+				s.downSince = time.Now()
+				s.mu.Unlock()
 			}
-			g.mu.Unlock()
-		case "success":
-			g.mu.Lock()
-			if g.client == cli {
-				g.qrBase64 = ""
-				g.pairCode = ""
-				g.status = "connected"
-				g.lastError = ""
-				g.permanentDisconnect = false
-				g.downSince = time.Time{}
-			}
-			g.mu.Unlock()
-			return
-		case whatsmeow.QRChannelEventPasskeyRequest:
-			msg := "akun ini meminta autentikasi passkey yang belum didukung UI web; silakan nonaktifkan/cek opsi login lain atau hubungi admin"
-			log.Printf("QR event passkey-request diterima")
-			g.mu.Lock()
-			if g.client == cli {
-				g.qrBase64 = ""
-				g.lastError = msg
-				g.status = "pairing"
-			}
-			g.mu.Unlock()
-		case "timeout":
-			g.scheduleQRRestart(cli, 2*time.Second, "")
-			return
-		default:
-			errMsg := fmt.Sprintf("QR event: %s", evt.Event)
-			if evt.Error != nil {
-				errMsg = fmt.Sprintf("QR error (%s): %v", evt.Event, evt.Error)
-			}
-			log.Println(errMsg)
-			g.scheduleQRRestart(cli, 5*time.Second, errMsg)
-			return
 		}
 	}
 }
 
-func (g *Gateway) handleEvent(raw interface{}) {
+func (s *AccountSession) scheduleQRRestart(cli *whatsmeow.Client, delay time.Duration, errMsg string) {
+	s.mu.Lock()
+	if s.restartingQR || s.client != cli {
+		s.mu.Unlock()
+		return
+	}
+	s.restartingQR = true
+	if errMsg != "" {
+		s.lastError = errMsg
+	}
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.restartingQR = false
+			s.mu.Unlock()
+		}()
+		select {
+		case <-s.stopCh:
+			return
+		case <-s.mgr.appCtx.Done():
+			return
+		case <-time.After(delay):
+		}
+		s.mu.RLock()
+		stillSame := s.client == cli
+		s.mu.RUnlock()
+		if !stillSame || cli.Store.ID != nil {
+			return
+		}
+		cli.Disconnect()
+		if err := s.initClient(s.mgr.appCtx); err != nil {
+			s.setError("gagal restart sesi QR: " + err.Error())
+		}
+	}()
+}
+
+func (s *AccountSession) startQRFlow(cli *whatsmeow.Client) {
+	qrChan, err := cli.GetQRChannel(s.mgr.appCtx)
+	if err != nil {
+		s.setError("gagal membuka channel QR: " + err.Error())
+		return
+	}
+	s.setStatus("awaiting_pair")
+	go func() {
+		for evt := range qrChan {
+			switch evt.Event {
+			case "code":
+				png, err := qrcode.Encode(evt.Code, qrcode.Medium, 256)
+				if err != nil {
+					s.setError("gagal membuat gambar QR: " + err.Error())
+					continue
+				}
+				s.mu.Lock()
+				s.qrBase64 = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+				s.status = "awaiting_pair"
+				s.lastError = ""
+				s.mu.Unlock()
+			case "success":
+				s.mu.Lock()
+				s.qrBase64 = ""
+				s.pairCode = ""
+				s.lastError = ""
+				s.status = "connected"
+				if cli.Store.ID != nil {
+					s.jidStr = cli.Store.ID.ToNonAD().String()
+				}
+				s.mu.Unlock()
+				s.persist()
+			case "timeout":
+				s.mu.Lock()
+				s.qrBase64 = ""
+				s.pairCode = ""
+				s.status = "awaiting_pair"
+				s.mu.Unlock()
+				s.scheduleQRRestart(cli, 2*time.Second, "")
+				return
+			case whatsmeow.QRChannelEventPasskeyRequest:
+				s.setError("WhatsApp meminta konfirmasi passkey saat menautkan perangkat")
+			default:
+				if evt.Error != nil {
+					s.setError(fmt.Sprintf("QR event %s: %v", evt.Event, evt.Error))
+				}
+			}
+		}
+	}()
+}
+
+func (s *AccountSession) isGroupAllowed(chat types.JID) bool {
+	jidStr := chat.ToNonAD().String()
+	s.mu.RLock()
+	mode := s.groupListenMode
+	_, ok := s.allowedGroups[jidStr]
+	s.mu.RUnlock()
+	switch mode {
+	case "none":
+		return false
+	case "allowlist":
+		return ok
+	default:
+		return true
+	}
+}
+
+func (s *AccountSession) pushInternalWebhook(payload WebhookPayload) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.internalWebhookEnabled {
+		return
+	}
+	if len(s.internalWebhookBuf) >= internalWebhookCap {
+		copy(s.internalWebhookBuf, s.internalWebhookBuf[1:])
+		s.internalWebhookBuf[len(s.internalWebhookBuf)-1] = payload
+		return
+	}
+	s.internalWebhookBuf = append(s.internalWebhookBuf, payload)
+}
+
+func (s *AccountSession) handleEvent(raw interface{}) {
 	switch evt := raw.(type) {
 	case *events.Connected:
-		g.mu.Lock()
-		g.status = "connected"
-		g.qrBase64 = ""
-		g.pairCode = ""
-		g.lastError = ""
-		g.permanentDisconnect = false
-		g.downSince = time.Time{}
-		g.mu.Unlock()
-		log.Println("WhatsApp terhubung")
+		s.mu.Lock()
+		s.status = "connected"
+		s.lastError = ""
+		s.permanentDisconnect = false
+		s.downSince = time.Time{}
+		if s.client != nil && s.client.Store.ID != nil {
+			s.jidStr = s.client.Store.ID.ToNonAD().String()
+		}
+		s.mu.Unlock()
+		s.persist()
+		log.Printf("[%s] WA terhubung: %s", s.id, s.currentJID())
 
 	case *events.PairSuccess:
-		g.mu.Lock()
-		g.status = "connected"
-		g.qrBase64 = ""
-		g.pairCode = ""
-		g.lastError = ""
-		g.permanentDisconnect = false
-		g.downSince = time.Time{}
-		g.mu.Unlock()
-		log.Printf("Pairing berhasil sebagai %s", evt.ID.String())
+		s.mu.Lock()
+		s.jidStr = evt.ID.ToNonAD().String()
+		s.status = "connected"
+		s.qrBase64 = ""
+		s.pairCode = ""
+		s.lastError = ""
+		s.mu.Unlock()
+		s.persist()
 
 	case *events.Disconnected:
-		g.mu.Lock()
-		if !g.permanentDisconnect && g.status == "connected" {
-			g.status = "reconnecting"
+		s.mu.Lock()
+		if !s.permanentDisconnect {
+			s.status = "reconnecting"
+			if s.downSince.IsZero() {
+				s.downSince = time.Now()
+			}
 		}
-		if g.downSince.IsZero() {
-			g.downSince = time.Now()
-		}
-		g.mu.Unlock()
-		log.Println("Koneksi terputus, menunggu reconnect otomatis...")
+		s.mu.Unlock()
 
 	case *events.LoggedOut:
-		log.Printf("Sesi logout dari perangkat: %v", evt.Reason)
-		g.mu.Lock()
-		cli := g.client
-		g.status = "pairing"
-		g.qrBase64 = ""
-		g.pairCode = ""
-		g.permanentDisconnect = false
-		g.lastError = "Sesi dikeluarkan dari perangkat: " + evt.Reason.String()
-		g.mu.Unlock()
-		go func() {
-			if cli != nil && cli.Store != nil {
-				if err := cli.Store.Delete(context.Background()); err != nil {
-					log.Printf("gagal menghapus store sesi: %v", err)
-				}
-				cli.Disconnect()
-			}
-			time.Sleep(1 * time.Second)
-			if err := g.initClient(context.Background()); err != nil {
-				log.Printf("gagal initClient ulang setelah logout: %v", err)
-				g.setError("gagal init ulang: " + err.Error())
-			}
-		}()
+		s.mu.Lock()
+		s.permanentDisconnect = true
+		s.status = "disconnected"
+		s.jidStr = ""
+		s.lastError = fmt.Sprintf("Akun logged out: %s", evt.Reason.String())
+		s.mu.Unlock()
+		s.persist()
 
 	case events.PermanentDisconnect:
-		desc := evt.PermanentDisconnectDescription()
-		log.Printf("Putus permanen: %s", desc)
-		g.mu.Lock()
-		g.permanentDisconnect = true
-		g.status = "disconnected"
-		g.lastError = desc
-		g.mu.Unlock()
+		s.mu.Lock()
+		s.permanentDisconnect = true
+		s.status = "disconnected"
+		s.lastError = evt.PermanentDisconnectDescription()
+		s.mu.Unlock()
 
 	case *events.Message:
 		if evt.Info.IsFromMe {
@@ -780,16 +1363,21 @@ func (g *Gateway) handleEvent(raw interface{}) {
 		if chatServer != types.DefaultUserServer && chatServer != types.GroupServer && chatServer != types.HiddenUserServer {
 			return
 		}
-		if evt.Info.IsGroup && !g.isGroupAllowed(evt.Info.Chat) {
+		if evt.Info.IsGroup && !s.isGroupAllowed(evt.Info.Chat) {
 			return
 		}
-		g.mu.RLock()
-		hook := g.webhookURL
-		internalOn := g.internalWebhookEnabled
-		cli := g.client
-		ch := g.webhookCh
-		g.mu.RUnlock()
-		hasDB := g.msgDB != nil
+
+		s.mu.RLock()
+		hook := s.webhookURL
+		internalOn := s.internalWebhookEnabled
+		cli := s.client
+		acctJID := s.jidStr
+		s.mu.RUnlock()
+
+		hasDB := s.mgr.msgDB != nil
+		s.mgr.mu.RLock()
+		ch := s.mgr.webhookCh
+		s.mgr.mu.RUnlock()
 		if !hasDB && !internalOn && (hook == "" || ch == nil) {
 			return
 		}
@@ -809,12 +1397,13 @@ func (g *Gateway) handleEvent(raw interface{}) {
 		}
 
 		if hasDB {
-			g.saveMessage(StoredMessage{
+			s.mgr.saveMessage(StoredMessage{
+				AccountID:  s.id,
 				ID:         evt.Info.ID,
 				Chat:       chatJID.ToNonAD().String(),
 				Sender:     fromJID.ToNonAD().String(),
 				SenderName: evt.Info.PushName,
-				FromMe:     evt.Info.IsFromMe,
+				FromMe:     false,
 				IsGroup:    evt.Info.IsGroup,
 				Text:       text,
 				Timestamp:  evt.Info.Timestamp.Unix(),
@@ -824,8 +1413,9 @@ func (g *Gateway) handleEvent(raw interface{}) {
 		if !internalOn && (hook == "" || ch == nil) {
 			return
 		}
-
 		payload := WebhookPayload{
+			AccountID:  s.id,
+			AccountJID: acctJID,
 			ID:         evt.Info.ID,
 			From:       fromJID.ToNonAD().String(),
 			Chat:       chatJID.ToNonAD().String(),
@@ -834,33 +1424,17 @@ func (g *Gateway) handleEvent(raw interface{}) {
 			Text:       text,
 			Timestamp:  evt.Info.Timestamp.UTC().Format(time.RFC3339),
 		}
-
 		if internalOn {
-			g.pushInternalWebhook(payload)
+			s.pushInternalWebhook(payload)
 		}
-
 		if hook != "" && ch != nil {
 			select {
 			case ch <- webhookJob{url: hook, payload: payload}:
 			default:
-				log.Printf("antrean webhook penuh, pesan %s dijatuhkan", payload.ID)
+				log.Printf("[%s] antrean webhook penuh, pesan %s dijatuhkan", s.id, payload.ID)
 			}
 		}
 	}
-}
-
-func (g *Gateway) pushInternalWebhook(payload WebhookPayload) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if !g.internalWebhookEnabled {
-		return
-	}
-	if len(g.internalWebhookBuf) >= internalWebhookCap {
-		copy(g.internalWebhookBuf, g.internalWebhookBuf[1:])
-		g.internalWebhookBuf[len(g.internalWebhookBuf)-1] = payload
-		return
-	}
-	g.internalWebhookBuf = append(g.internalWebhookBuf, payload)
 }
 
 func resolvePN(ctx context.Context, cli *whatsmeow.Client, jid, alt types.JID) types.JID {
@@ -882,69 +1456,25 @@ func extractText(msg *waE2E.Message) string {
 	if msg == nil {
 		return ""
 	}
-	if t := msg.GetConversation(); t != "" {
-		return t
+	if msg.Conversation != nil && *msg.Conversation != "" {
+		return *msg.Conversation
 	}
-	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		return ext.GetText()
+	if msg.ExtendedTextMessage != nil && msg.ExtendedTextMessage.Text != nil {
+		return *msg.ExtendedTextMessage.Text
 	}
 	return ""
 }
 
-func (g *Gateway) webhookWorker(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case job := <-g.webhookCh:
-			g.deliverWebhook(job.url, job.payload)
-		}
-	}
+func (s *AccountSession) setStatus(st string) {
+	s.mu.Lock()
+	s.status = st
+	s.mu.Unlock()
 }
 
-func (g *Gateway) deliverWebhook(url string, payload WebhookPayload) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	delays := []time.Duration{0, 2 * time.Second, 5 * time.Second}
-	var lastErr error
-	for attempt, d := range delays {
-		if d > 0 {
-			time.Sleep(d)
-		}
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
-		if err != nil {
-			log.Printf("webhook request error: %v", err)
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := g.httpClient.Do(req)
-		if err != nil {
-			lastErr = err
-			log.Printf("webhook percobaan %d gagal (%s): %v", attempt+1, payload.ID, err)
-			continue
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return
-		}
-		lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-		log.Printf("webhook percobaan %d status non-2xx (%s): %d", attempt+1, payload.ID, resp.StatusCode)
-	}
-	log.Printf("webhook gagal permanen setelah 3 percobaan (%s): %v", payload.ID, lastErr)
-}
-
-func (g *Gateway) setStatus(s string) {
-	g.mu.Lock()
-	g.status = s
-	g.mu.Unlock()
-}
-
-func (g *Gateway) setError(msg string) {
-	g.mu.Lock()
-	g.lastError = msg
-	g.mu.Unlock()
+func (s *AccountSession) setError(msg string) {
+	s.mu.Lock()
+	s.lastError = msg
+	s.mu.Unlock()
 }
 
 func parseTargetJID(to string) (types.JID, error) {
@@ -963,32 +1493,277 @@ func parseTargetJID(to string) (types.JID, error) {
 }
 
 func writeJSON(w http.ResponseWriter, code int, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func (g *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
-	g.mu.RLock()
-	cli := g.client
-	st := g.status
-	qr := g.qrBase64
-	pair := g.pairCode
-	lastErr := g.lastError
-	hook := g.webhookURL
-	internalOn := g.internalWebhookEnabled
-	internalCount := len(g.internalWebhookBuf)
-	perm := g.permanentDisconnect
-	g.mu.RUnlock()
+// ---------- Account Management Handlers (Master Only) ----------
 
-	jid := ""
-	loggedIn := false
-	if cli != nil {
-		loggedIn = cli.IsLoggedIn()
-		if cli.Store != nil && cli.Store.ID != nil {
-			jid = cli.Store.ID.ToNonAD().String()
+func (m *Manager) handleAccounts(w http.ResponseWriter, r *http.Request) {
+	info := getAuth(r)
+	switch r.Method {
+	case http.MethodGet:
+		m.mu.RLock()
+		ids := make([]string, 0, len(m.sessions))
+		for id := range m.sessions {
+			if info.IsMaster || id == info.AccountID {
+				ids = append(ids, id)
+			}
 		}
+		m.mu.RUnlock()
+		sort.Strings(ids)
+		items := make([]map[string]interface{}, 0, len(ids))
+		for _, id := range ids {
+			s := m.getSession(id)
+			if s == nil {
+				continue
+			}
+			s.mu.RLock()
+			cli := s.client
+			st := s.status
+			perm := s.permanentDisconnect
+			label := s.label
+			devName := s.deviceName
+			devPlat := s.devicePlatform
+			hook := s.webhookURL
+			grpMode := s.groupListenMode
+			hasToken := s.tokenHash != ""
+			s.mu.RUnlock()
+			loggedIn := cli != nil && cli.IsLoggedIn()
+			if perm {
+				st = "disconnected"
+			} else if loggedIn {
+				st = "connected"
+			}
+			items = append(items, map[string]interface{}{
+				"account_id":        id,
+				"label":             label,
+				"account_jid":       s.currentJID(),
+				"status":            st,
+				"connected":         loggedIn,
+				"device_name":       devName,
+				"device_platform":   devPlat,
+				"webhook_active":    hook != "",
+				"group_listen_mode": grpMode,
+				"has_token":         hasToken,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"is_master":    info.IsMaster,
+			"max_accounts": m.maxAccounts,
+			"count":        len(items),
+			"accounts":     items,
+		})
+
+	case http.MethodPost:
+		if !info.IsMaster {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "hanya MASTER_API_KEY / API_KEY utama yang dapat menambah akun"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		var req struct {
+			ID             string `json:"id"`
+			Label          string `json:"label"`
+			DeviceName     string `json:"device_name"`
+			DevicePlatform string `json:"device_platform"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
+			return
+		}
+		id := strings.TrimSpace(req.ID)
+		if !validAcctIDRe.MatchString(id) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id akun hanya boleh huruf, angka, _ atau - (2-32 karakter)"})
+			return
+		}
+		m.mu.RLock()
+		count := len(m.sessions)
+		_, exists := m.sessions[id]
+		m.mu.RUnlock()
+		if exists {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "id akun sudah ada"})
+			return
+		}
+		if count >= m.maxAccounts {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("batas MAX_ACCOUNTS (%d) tercapai", m.maxAccounts)})
+			return
+		}
+		devName := envOrStr(req.DeviceName, m.defaultDevName)
+		_, pairCli, platName := resolveDevicePlatform(envOrStr(req.DevicePlatform, m.defaultDevPlat))
+		token := generateToken("wa_acc_", 16)
+		tokHash := hashToken(token)
+		label := strings.TrimSpace(req.Label)
+		if label == "" {
+			label = id
+		}
+		rec := AccountRecord{
+			ID:             id,
+			Label:          label,
+			TokenHash:      tokHash,
+			DeviceName:     devName,
+			DevicePlatform: platName,
+			GroupMode:      "all",
+			AllowedGroups:  []string{},
+			CreatedAt:      time.Now().Unix(),
+		}
+		if err := m.upsertAccount(rec); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		sess := &AccountSession{
+			mgr:             m,
+			id:              id,
+			label:           label,
+			tokenHash:       tokHash,
+			deviceName:      devName,
+			devicePlatform:  platName,
+			pairClient:      pairCli,
+			status:          "initializing",
+			groupListenMode: "all",
+			allowedGroups:   make(map[string]struct{}),
+			stopCh:          make(chan struct{}),
+		}
+		m.mu.Lock()
+		m.sessions[id] = sess
+		m.tokenToAccount[tokHash] = id
+		m.mu.Unlock()
+
+		if err := sess.initClient(m.appCtx); err != nil {
+			log.Printf("[%s] gagal init client baru: %v", id, err)
+		}
+		go sess.watchdogLoop(m.appCtx)
+
+		writeJSON(w, http.StatusCreated, map[string]interface{}{
+			"ok":            true,
+			"account_id":    id,
+			"label":         label,
+			"account_token": token,
+			"note":          "Simpan account_token ini sekarang; hanya ditampilkan sekali.",
+		})
+
+	case http.MethodDelete:
+		if !info.IsMaster {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "hanya master key yang dapat menghapus akun"})
+			return
+		}
+		id := strings.TrimSpace(r.URL.Query().Get("account_id"))
+		if id == "" || id == "default" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sertakan ?account_id=... (akun 'default' tidak dapat dihapus, gunakan Logout)"})
+			return
+		}
+		sess := m.getSession(id)
+		if sess == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "akun tidak ditemukan"})
+			return
+		}
+		sess.stopOnce.Do(func() { close(sess.stopCh) })
+		sess.mu.RLock()
+		cli := sess.client
+		tokHash := sess.tokenHash
+		sess.mu.RUnlock()
+		if cli != nil {
+			if cli.IsLoggedIn() {
+				_ = cli.Logout(r.Context())
+			}
+			cli.Disconnect()
+		}
+		m.mu.Lock()
+		delete(m.sessions, id)
+		if tokHash != "" {
+			delete(m.tokenToAccount, tokHash)
+		}
+		m.mu.Unlock()
+		_, _ = m.metaDB.Exec(`DELETE FROM accounts WHERE id = ?`, id)
+		if m.msgDB != nil {
+			_, _ = m.msgDB.Exec(`DELETE FROM messages WHERE account_id = ?`, id)
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "deleted_account_id": id})
+
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan GET, POST, atau DELETE"})
 	}
+}
+
+func envOrStr(val, fallback string) string {
+	if s := strings.TrimSpace(val); s != "" {
+		return s
+	}
+	return fallback
+}
+
+func (m *Manager) handleAccountTokenRotate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	info := getAuth(r)
+	if !info.IsMaster {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "hanya master key yang dapat membuat/merotasi account_token"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	var req struct {
+		AccountID string `json:"account_id"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	id := strings.TrimSpace(req.AccountID)
+	if id == "" {
+		id = info.AccountID
+	}
+	if id == "" {
+		id = "default"
+	}
+	sess := m.getSession(id)
+	if sess == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "akun tidak ditemukan"})
+		return
+	}
+	newToken := generateToken("wa_acc_", 16)
+	newHash := hashToken(newToken)
+	sess.mu.Lock()
+	oldHash := sess.tokenHash
+	sess.tokenHash = newHash
+	sess.mu.Unlock()
+	m.mu.Lock()
+	if oldHash != "" {
+		delete(m.tokenToAccount, oldHash)
+	}
+	m.tokenToAccount[newHash] = id
+	m.mu.Unlock()
+	sess.persist()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":            true,
+		"account_id":    id,
+		"account_token": newToken,
+		"note":          "Simpan account_token ini sekarang; hanya ditampilkan sekali.",
+	})
+}
+
+// ---------- Per-Account API Handlers ----------
+
+func (m *Manager) handleStatus(w http.ResponseWriter, r *http.Request) {
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	s.mu.RLock()
+	cli := s.client
+	st := s.status
+	qr := s.qrBase64
+	pair := s.pairCode
+	lastErr := s.lastError
+	hook := s.webhookURL
+	internalOn := s.internalWebhookEnabled
+	internalCount := len(s.internalWebhookBuf)
+	perm := s.permanentDisconnect
+	grpMode := s.groupListenMode
+	grpCount := len(s.allowedGroups)
+	s.mu.RUnlock()
+
+	jid := s.currentJID()
+	loggedIn := cli != nil && cli.IsLoggedIn()
 	if perm {
 		st = "disconnected"
 	} else if loggedIn {
@@ -998,27 +1773,34 @@ func (g *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":         st,
-		"connected":      loggedIn,
-		"jid":            jid,
-		"qr_base64":      qr,
-		"pair_code":      pair,
-		"last_error":     lastErr,
+		"account_id":               s.id,
+		"account_jid":              jid,
+		"status":                   st,
+		"connected":                loggedIn,
+		"jid":                      jid,
+		"qr_base64":                qr,
+		"pair_code":                pair,
+		"last_error":               lastErr,
 		"webhook_url":              hook,
 		"webhook_active":           hook != "",
 		"webhook_internal_enabled": internalOn,
 		"webhook_internal_count":   internalCount,
 		"webhook_internal_limit":   internalWebhookCap,
-		"history_enabled":          g.msgDB != nil,
-		"history_ttl_hours":        int(g.historyTTL / time.Hour),
-		"group_listen_mode":        g.getGroupListenMode(),
-		"allowed_groups_count":     g.getAllowedGroupsCount(),
+		"history_enabled":          m.msgDB != nil,
+		"history_ttl_hours":        int(m.historyTTL / time.Hour),
+		"group_listen_mode":        grpMode,
+		"allowed_groups_count":     grpCount,
 	})
 }
 
-func (g *Gateway) handlePair(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handlePair(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
@@ -1031,15 +1813,14 @@ func (g *Gateway) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	digits := normalizePhone(req.Phone)
 	if len(digits) < 8 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "masukkan nomor HP yang valid (contoh 08123456789 atau 628123456789)"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "masukkan nomor HP yang valid"})
 		return
 	}
-
-	g.mu.RLock()
-	cli := g.client
-	devName := g.deviceName
-	pairCli := g.pairClient
-	g.mu.RUnlock()
+	s.mu.RLock()
+	cli := s.client
+	devName := s.deviceName
+	pairCli := s.pairClient
+	s.mu.RUnlock()
 	if cli == nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "client belum siap"})
 		return
@@ -1054,24 +1835,30 @@ func (g *Gateway) handlePair(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
 	code, err := cli.PairPhone(r.Context(), digits, true, pairCli, devName)
 	if err != nil {
-		g.setError(err.Error())
+		s.setError(err.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-
-	g.mu.Lock()
-	g.pairCode = code
-	g.lastError = ""
-	g.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]string{"pair_code": code})
+	s.mu.Lock()
+	s.pairCode = code
+	s.lastError = ""
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"account_id": s.id,
+		"pair_code":  code,
+	})
 }
 
-func (g *Gateway) handleWebhook(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
@@ -1083,62 +1870,70 @@ func (g *Gateway) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	url := strings.TrimSpace(req.URL)
-	g.mu.RLock()
-	webhookFile := g.webhookFile
-	g.mu.RUnlock()
-
-	if err := os.WriteFile(webhookFile, []byte(url), 0o600); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menyimpan webhook: " + err.Error()})
-		return
-	}
 	if url != "" {
-		g.ensureWebhookWorkers()
+		m.ensureWebhookWorkers()
 	}
-	g.mu.Lock()
-	g.webhookURL = url
-	g.mu.Unlock()
+	s.mu.Lock()
+	s.webhookURL = url
+	s.mu.Unlock()
+	s.persist()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"account_id":     s.id,
+		"account_jid":    s.currentJID(),
 		"webhook_url":    url,
 		"webhook_active": url != "",
 	})
 }
 
-func (g *Gateway) handleInternalWebhook(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleInternalWebhook(w http.ResponseWriter, r *http.Request) {
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
-		g.mu.RLock()
-		enabled := g.internalWebhookEnabled
-		n := len(g.internalWebhookBuf)
+		s.mu.RLock()
+		enabled := s.internalWebhookEnabled
+		n := len(s.internalWebhookBuf)
 		items := make([]WebhookPayload, n)
-		// Terbaru di urutan pertama
 		for i := 0; i < n; i++ {
-			items[i] = g.internalWebhookBuf[n-1-i]
+			items[i] = s.internalWebhookBuf[n-1-i]
 		}
-		g.mu.RUnlock()
+		s.mu.RUnlock()
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"enabled": enabled,
-			"count":   n,
-			"limit":   internalWebhookCap,
-			"items":   items,
+			"account_id":  s.id,
+			"account_jid": s.currentJID(),
+			"enabled":     enabled,
+			"count":       n,
+			"limit":       internalWebhookCap,
+			"items":       items,
 		})
 	case http.MethodDelete:
-		g.mu.Lock()
-		g.internalWebhookBuf = nil
-		enabled := g.internalWebhookEnabled
-		g.mu.Unlock()
+		s.mu.Lock()
+		s.internalWebhookBuf = nil
+		enabled := s.internalWebhookEnabled
+		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"enabled": enabled,
-			"count":   0,
-			"limit":   internalWebhookCap,
+			"account_id":  s.id,
+			"account_jid": s.currentJID(),
+			"enabled":     enabled,
+			"count":       0,
+			"limit":       internalWebhookCap,
 		})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan GET atau DELETE"})
 	}
 }
 
-func (g *Gateway) handleInternalWebhookToggle(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleInternalWebhookToggle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
@@ -1149,37 +1944,85 @@ func (g *Gateway) handleInternalWebhookToggle(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
 		return
 	}
-	g.mu.RLock()
-	file := g.internalWebhookFile
-	g.mu.RUnlock()
-	val := "0"
-	if req.Enabled {
-		val = "1"
-	}
-	if err := os.WriteFile(file, []byte(val), 0o600); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menyimpan status webhook internal: " + err.Error()})
-		return
-	}
-	g.mu.Lock()
-	g.internalWebhookEnabled = req.Enabled
+	s.mu.Lock()
+	s.internalWebhookEnabled = req.Enabled
 	if !req.Enabled {
-		g.internalWebhookBuf = nil
+		s.internalWebhookBuf = nil
 	}
-	count := len(g.internalWebhookBuf)
-	g.mu.Unlock()
+	count := len(s.internalWebhookBuf)
+	s.mu.Unlock()
+	s.persist()
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"enabled": req.Enabled,
-		"count":   count,
-		"limit":   internalWebhookCap,
+		"account_id":  s.id,
+		"account_jid": s.currentJID(),
+		"enabled":     req.Enabled,
+		"count":       count,
+		"limit":       internalWebhookCap,
 	})
 }
 
-func (g *Gateway) handleGroups(w http.ResponseWriter, r *http.Request) {
-	g.mu.RLock()
-	cli := g.client
-	g.mu.RUnlock()
-	if cli == nil || !cli.IsLoggedIn() || cli.Store.ID == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "WA belum terhubung"})
+func (m *Manager) handleGroupSettings(w http.ResponseWriter, r *http.Request) {
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		s.mu.RLock()
+		mode := s.groupListenMode
+		groups := make([]string, 0, len(s.allowedGroups))
+		for g := range s.allowedGroups {
+			groups = append(groups, g)
+		}
+		s.mu.RUnlock()
+		sort.Strings(groups)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"account_id":  s.id,
+			"account_jid": s.currentJID(),
+			"mode":        mode,
+			"groups":      groups,
+		})
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		var cfg GroupFilterConfig
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
+			return
+		}
+		mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
+		if mode != "all" && mode != "allowlist" && mode != "none" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode harus all, allowlist, atau none"})
+			return
+		}
+		groups := normalizeGroupList(cfg.Groups)
+		s.mu.Lock()
+		s.groupListenMode = mode
+		s.allowedGroups = makeGroupSet(groups)
+		s.mu.Unlock()
+		s.persist()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"account_id":  s.id,
+			"account_jid": s.currentJID(),
+			"mode":        mode,
+			"groups":      groups,
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan GET atau POST"})
+	}
+}
+
+func (m *Manager) handleGroups(w http.ResponseWriter, r *http.Request) {
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	s.mu.RLock()
+	cli := s.client
+	s.mu.RUnlock()
+	if cli == nil || !cli.IsLoggedIn() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "WA belum terhubung"})
 		return
 	}
 	groups, err := cli.GetJoinedGroups(r.Context())
@@ -1187,20 +2030,100 @@ func (g *Gateway) handleGroups(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	type groupItem struct {
-		JID  string `json:"jid"`
-		Name string `json:"name"`
+	items := make([]map[string]string, 0, len(groups))
+	for _, g := range groups {
+		items = append(items, map[string]string{
+			"name": g.Name,
+			"jid":  g.JID.String(),
+		})
 	}
-	out := make([]groupItem, 0, len(groups))
-	for _, gr := range groups {
-		out = append(out, groupItem{JID: gr.JID.String(), Name: gr.Name})
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"groups": out})
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"account_id":  s.id,
+		"account_jid": s.currentJID(),
+		"groups":      items,
+	})
 }
 
-func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleMessages(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan GET"})
+		return
+	}
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	if m.msgDB == nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"account_id":  s.id,
+			"account_jid": s.currentJID(),
+			"enabled":     false,
+			"ttl_hours":   0,
+			"count":       0,
+			"items":       []StoredMessage{},
+		})
+		return
+	}
+	limit := 50
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+			if n > 200 {
+				n = 200
+			}
+			limit = n
+		}
+	}
+	chatFilter := strings.TrimSpace(r.URL.Query().Get("chat"))
+	var rows *sql.Rows
+	if chatFilter != "" {
+		if jid, jerr := parseTargetJID(chatFilter); jerr == nil {
+			chatFilter = jid.ToNonAD().String()
+		}
+		rows, err = m.msgDB.Query(
+			`SELECT account_id, id, chat, sender, sender_name, from_me, is_group, text, ts FROM messages WHERE account_id = ? AND chat = ? ORDER BY ts DESC LIMIT ?`,
+			s.id, chatFilter, limit,
+		)
+	} else {
+		rows, err = m.msgDB.Query(
+			`SELECT account_id, id, chat, sender, sender_name, from_me, is_group, text, ts FROM messages WHERE account_id = ? ORDER BY ts DESC LIMIT ?`,
+			s.id, limit,
+		)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	items := make([]StoredMessage, 0, limit)
+	for rows.Next() {
+		var msg StoredMessage
+		var fromMeInt, isGroupInt int
+		if rows.Scan(&msg.AccountID, &msg.ID, &msg.Chat, &msg.Sender, &msg.SenderName, &fromMeInt, &isGroupInt, &msg.Text, &msg.Timestamp) != nil {
+			continue
+		}
+		msg.FromMe = fromMeInt != 0
+		msg.IsGroup = isGroupInt != 0
+		items = append(items, msg)
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"account_id":  s.id,
+		"account_jid": s.currentJID(),
+		"enabled":     true,
+		"ttl_hours":   int(m.historyTTL / time.Hour),
+		"count":       len(items),
+		"items":       items,
+	})
+}
+
+func (m *Manager) handleSend(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
@@ -1224,7 +2147,7 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 	replyText := req.ReplyText
 	toRaw := strings.TrimSpace(req.To)
 	if replyID != "" {
-		if saved, ok := g.getMessage(replyID); ok {
+		if saved, ok := m.getMessage(s.id, replyID); ok {
 			if toRaw == "" {
 				toRaw = saved.Chat
 			}
@@ -1241,20 +2164,16 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-
-	g.mu.RLock()
-	cli := g.client
-	g.mu.RUnlock()
+	s.mu.RLock()
+	cli := s.client
+	s.mu.RUnlock()
 	if cli == nil || !cli.IsLoggedIn() || cli.Store.ID == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "WA belum terhubung"})
 		return
 	}
-
 	var msg *waE2E.Message
 	if replyID != "" {
-		ctxInfo := &waE2E.ContextInfo{
-			StanzaID: proto.String(replyID),
-		}
+		ctxInfo := &waE2E.ContextInfo{StanzaID: proto.String(replyID)}
 		if replySender != "" {
 			senderJID, err := parseTargetJID(replySender)
 			if err != nil {
@@ -1266,9 +2185,7 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 			ctxInfo.Participant = proto.String(jid.ToNonAD().String())
 		}
 		if replyText != "" {
-			ctxInfo.QuotedMessage = &waE2E.Message{
-				Conversation: proto.String(replyText),
-			}
+			ctxInfo.QuotedMessage = &waE2E.Message{Conversation: proto.String(replyText)}
 		}
 		msg = &waE2E.Message{
 			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
@@ -1277,18 +2194,16 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	} else {
-		msg = &waE2E.Message{
-			Conversation: proto.String(req.Text),
-		}
+		msg = &waE2E.Message{Conversation: proto.String(req.Text)}
 	}
-
 	resp, err := cli.SendMessage(r.Context(), jid, msg)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	selfJID := cli.Store.ID.ToNonAD().String()
-	g.saveMessage(StoredMessage{
+	m.saveMessage(StoredMessage{
+		AccountID: s.id,
 		ID:        resp.ID,
 		Chat:      jid.ToNonAD().String(),
 		Sender:    selfJID,
@@ -1298,16 +2213,23 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 		Timestamp: resp.Timestamp.Unix(),
 	})
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"ok":        true,
-		"id":        resp.ID,
-		"to":        jid.String(),
-		"timestamp": resp.Timestamp.UTC().Format(time.RFC3339),
+		"ok":          true,
+		"account_id":  s.id,
+		"account_jid": selfJID,
+		"id":          resp.ID,
+		"to":          jid.String(),
+		"timestamp":   resp.Timestamp.UTC().Format(time.RFC3339),
 	})
 }
 
-func (g *Gateway) handleDeleteEveryone(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleDeleteEveryone(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
@@ -1327,7 +2249,7 @@ func (g *Gateway) handleDeleteEveryone(w http.ResponseWriter, r *http.Request) {
 	}
 	toRaw := strings.TrimSpace(req.To)
 	rawSender := strings.TrimSpace(req.Sender)
-	if saved, ok := g.getMessage(msgID); ok {
+	if saved, ok := m.getMessage(s.id, msgID); ok {
 		if toRaw == "" {
 			toRaw = saved.Chat
 		}
@@ -1348,15 +2270,13 @@ func (g *Gateway) handleDeleteEveryone(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	g.mu.RLock()
-	cli := g.client
-	g.mu.RUnlock()
+	s.mu.RLock()
+	cli := s.client
+	s.mu.RUnlock()
 	if cli == nil || !cli.IsLoggedIn() || cli.Store.ID == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "WA belum terhubung"})
 		return
 	}
-
 	resp, err := cli.SendMessage(r.Context(), chatJID, cli.BuildRevoke(chatJID, senderJID, msgID))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1364,6 +2284,8 @@ func (g *Gateway) handleDeleteEveryone(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":                true,
+		"account_id":        s.id,
+		"account_jid":       s.currentJID(),
 		"mode":              "everyone",
 		"id":                resp.ID,
 		"target_message_id": msgID,
@@ -1372,9 +2294,14 @@ func (g *Gateway) handleDeleteEveryone(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (g *Gateway) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
+		return
+	}
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
@@ -1401,7 +2328,7 @@ func (g *Gateway) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 	if req.FromMe != nil {
 		fromMe = *req.FromMe
 	}
-	if saved, ok := g.getMessage(msgID); ok {
+	if saved, ok := m.getMessage(s.id, msgID); ok {
 		if toRaw == "" {
 			toRaw = saved.Chat
 		}
@@ -1435,15 +2362,13 @@ func (g *Gateway) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 	if ts <= 0 {
 		ts = time.Now().Unix()
 	}
-
-	g.mu.RLock()
-	cli := g.client
-	g.mu.RUnlock()
+	s.mu.RLock()
+	cli := s.client
+	s.mu.RUnlock()
 	if cli == nil || !cli.IsLoggedIn() || cli.Store.ID == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "WA belum terhubung"})
 		return
 	}
-
 	patch := appstate.PatchInfo{
 		Timestamp: time.Now(),
 		Type:      appstate.WAPatchRegularHigh,
@@ -1464,6 +2389,8 @@ func (g *Gateway) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":                true,
+		"account_id":        s.id,
+		"account_jid":       s.currentJID(),
 		"mode":              "me",
 		"target_message_id": msgID,
 		"to":                chatJID.String(),
@@ -1471,178 +2398,52 @@ func (g *Gateway) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (g *Gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan GET"})
-		return
-	}
-	if g.msgDB == nil {
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"enabled":   false,
-			"ttl_hours": 0,
-			"count":     0,
-			"items":     []StoredMessage{},
-		})
-		return
-	}
-	limit := 50
-	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
-		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
-			if n > 200 {
-				n = 200
-			}
-			limit = n
-		}
-	}
-	chatFilter := strings.TrimSpace(r.URL.Query().Get("chat"))
-	var (
-		rows *sql.Rows
-		err  error
-	)
-	if chatFilter != "" {
-		if jid, jerr := parseTargetJID(chatFilter); jerr == nil {
-			chatFilter = jid.ToNonAD().String()
-		}
-		rows, err = g.msgDB.Query(
-			`SELECT id, chat, sender, sender_name, from_me, is_group, text, ts FROM messages WHERE chat = ? ORDER BY ts DESC LIMIT ?`,
-			chatFilter, limit,
-		)
-	} else {
-		rows, err = g.msgDB.Query(
-			`SELECT id, chat, sender, sender_name, from_me, is_group, text, ts FROM messages ORDER BY ts DESC LIMIT ?`,
-			limit,
-		)
-	}
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	defer rows.Close()
-	items := make([]StoredMessage, 0, limit)
-	for rows.Next() {
-		var m StoredMessage
-		var fromMeInt, isGroupInt int
-		if scanErr := rows.Scan(&m.ID, &m.Chat, &m.Sender, &m.SenderName, &fromMeInt, &isGroupInt, &m.Text, &m.Timestamp); scanErr != nil {
-			continue
-		}
-		m.FromMe = fromMeInt != 0
-		m.IsGroup = isGroupInt != 0
-		items = append(items, m)
-	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"enabled":   true,
-		"ttl_hours": int(g.historyTTL / time.Hour),
-		"count":     len(items),
-		"items":     items,
-	})
-}
-
-func (g *Gateway) getGroupListenMode() string {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	return g.groupListenMode
-}
-
-func (g *Gateway) getAllowedGroupsCount() int {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	return len(g.allowedGroups)
-}
-
-func (g *Gateway) handleGroupSettings(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		g.mu.RLock()
-		mode := g.groupListenMode
-		groups := make([]string, 0, len(g.allowedGroups))
-		for jid := range g.allowedGroups {
-			groups = append(groups, jid)
-		}
-		g.mu.RUnlock()
-		writeJSON(w, http.StatusOK, GroupFilterConfig{
-			Mode:   mode,
-			Groups: groups,
-		})
-	case http.MethodPost:
-		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-		var cfg GroupFilterConfig
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "JSON tidak valid"})
-			return
-		}
-		mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
-		if mode != "all" && mode != "allowlist" && mode != "none" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode harus all, allowlist, atau none"})
-			return
-		}
-		groups := normalizeGroupList(cfg.Groups)
-		payload := GroupFilterConfig{Mode: mode, Groups: groups}
-		data, err := json.MarshalIndent(payload, "", "  ")
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-		g.mu.RLock()
-		file := g.groupFilterFile
-		g.mu.RUnlock()
-		if err := os.WriteFile(file, data, 0o600); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menyimpan filter grup: " + err.Error()})
-			return
-		}
-		g.mu.Lock()
-		g.groupListenMode = mode
-		g.allowedGroups = makeGroupSet(groups)
-		g.mu.Unlock()
-		writeJSON(w, http.StatusOK, payload)
-	default:
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan GET atau POST"})
-	}
-}
-
-func (g *Gateway) handleLogout(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan POST"})
 		return
 	}
-	g.mu.RLock()
-	cli := g.client
-	g.mu.RUnlock()
-
-	warning := ""
+	s, err := m.resolveSession(r)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	s.mu.RLock()
+	cli := s.client
+	s.mu.RUnlock()
 	if cli != nil {
-		if cli.IsLoggedIn() && cli.Store.ID != nil {
+		if cli.IsLoggedIn() {
 			if err := cli.Logout(r.Context()); err != nil {
-				warning = "gagal memberi tahu server WhatsApp saat logout (" + err.Error() + "); hapus perangkat secara manual di HP bila masih tercantum"
-				log.Println(warning)
+				log.Printf("[%s] logout remote gagal: %v", s.id, err)
 			}
-		} else if cli.Store.ID != nil {
-			warning = "logout dilakukan saat offline; hapus perangkat secara manual di HP bila masih tercantum"
+		}
+		if cli.Store != nil {
+			_ = cli.Store.Delete(r.Context())
 		}
 		cli.Disconnect()
-		if cli.Store != nil {
-			if err := cli.Store.Delete(context.Background()); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menghapus sesi lokal: " + err.Error()})
-				return
-			}
-		}
 	}
-	if err := g.initClient(context.Background()); err != nil {
+	s.mu.Lock()
+	s.jidStr = ""
+	s.mu.Unlock()
+	s.persist()
+	if err := s.initClient(m.appCtx); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	res := map[string]interface{}{"ok": true}
-	if warning != "" {
-		res["warning"] = warning
-	}
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":         true,
+		"account_id": s.id,
+	})
 }
 
-func (g *Gateway) handleUI(w http.ResponseWriter, _ *http.Request) {
+// ---------- HTML Views (In-Page Password-Only Login, No Popup!) ----------
+
+func (m *Manager) handleUI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(indexHTML))
 }
 
-func (g *Gateway) handleDoc(w http.ResponseWriter, _ *http.Request) {
+func (m *Manager) handleDoc(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(docHTML))
 }
@@ -1656,20 +2457,20 @@ const indexHTML = `<!doctype html>
   <style>
     :root { color-scheme: light; }
     * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 560px; margin: 28px auto; padding: 0 16px; background: #f6f7f9; color: #181a1f; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 580px; margin: 28px auto; padding: 0 16px; background: #f6f7f9; color: #181a1f; }
     .card { background: #fff; border: 1px solid #e3e6eb; border-radius: 12px; padding: 18px; margin-bottom: 14px; }
     h1 { font-size: 20px; margin: 0 0 6px; }
     h2 { font-size: 15px; margin: 0 0 10px; }
     a { color: #2563eb; text-decoration: none; }
     a:hover { text-decoration: underline; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .btn-row { display: flex; gap: 8px; margin-top: 10px; }
     .btn-row button { margin-top: 0; }
     .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e8ecf2; }
     .badge.ok { background: #d9f7e5; color: #0f6b36; }
     .badge.warn { background: #fff2cc; color: #7a5200; }
     .badge.err { background: #fee2e2; color: #b91c1c; }
-    input, textarea, button { width: 100%; font: inherit; font-size: 14px; padding: 9px 11px; border-radius: 8px; border: 1px solid #cfd5de; margin-top: 6px; }
+    input, textarea, select, button { width: 100%; font: inherit; font-size: 14px; padding: 9px 11px; border-radius: 8px; border: 1px solid #cfd5de; margin-top: 6px; }
     textarea { min-height: 76px; resize: vertical; }
     button { background: #16a34a; color: #fff; border: none; font-weight: 600; cursor: pointer; margin-top: 10px; }
     button.sec { background: #e9edf3; color: #1f2430; }
@@ -1695,126 +2496,306 @@ const indexHTML = `<!doctype html>
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="row">
-      <div>
-        <h1>WA Gateway Slim</h1>
-        <div id="jid" class="muted">Memuat status...</div>
-      </div>
+  <!-- In-page login (password/API_KEY only, NO username, NO browser popup) -->
+  <div id="loginView" class="card">
+    <h1>WA Gateway Slim</h1>
+    <p class="muted" style="margin-top:2px;">Masukkan <strong>API_KEY</strong> (atau <code>account_token</code>) untuk membuka dashboard. Tidak perlu username.</p>
+    <form onsubmit="doLogin(event)">
+      <input id="loginKey" type="password" placeholder="API_KEY / MASTER_API_KEY / account_token" autocomplete="current-password" required />
+      <button type="submit">Masuk</button>
+    </form>
+    <div id="loginMsg" class="msg err"></div>
+    <div style="margin-top:10px;"><a href="/doc" class="muted">Dokumentasi (/doc)</a></div>
+  </div>
+
+  <!-- Dashboard View -->
+  <div id="appView" class="hidden">
+    <div class="card">
       <div class="row">
-        <span id="badge" class="badge">...</span>
-        <button class="small sec" onclick="refresh()">Refresh</button>
-        <button id="logoutBtn" class="small danger hidden" onclick="doLogout()">Logout</button>
+        <div>
+          <h1>WA Gateway Slim</h1>
+          <div id="jid" class="muted">Memuat status...</div>
+        </div>
+        <div class="row">
+          <span id="badge" class="badge">...</span>
+          <button class="small sec" onclick="refresh()">Refresh</button>
+          <button id="logoutBtn" class="small danger hidden" onclick="doLogout()">Logout WA</button>
+          <button class="small sec" onclick="doUILogout()" title="Keluar dari dashboard">Keluar</button>
+        </div>
       </div>
-    </div>
-    <div class="row" style="margin-top:8px;">
-      <div id="pollInfo" class="muted"></div>
-      <a href="/doc" class="muted">Dokumentasi (/doc)</a>
-    </div>
-    <div id="topErr" class="msg err"></div>
-  </div>
 
-  <div id="pairCard" class="card hidden">
-    <h2>Tautkan Perangkat (QR atau Nomor HP)</h2>
-    <div id="qrBox" class="muted">Menunggu QR code...</div>
-    <hr style="border:none;border-top:1px solid #eef0f4;margin:16px 0;" />
-    <label for="phone" class="muted">Atau login via nomor HP (contoh: 08123456789 atau 628123456789):</label>
-    <input id="phone" placeholder="08123456789" />
-    <button class="sec" onclick="requestPair()">Minta Kode Pairing</button>
-    <div class="muted">Kode pairing mengikuti masa aktif sesi QR (sekitar 160 detik).</div>
-    <div id="pairCode" class="code hidden"></div>
-    <div id="pairMsg" class="msg"></div>
-  </div>
-
-  <div class="card">
-    <div class="row">
-      <h2 style="margin:0;">Webhook Pesan Masuk (Teks Saja)</h2>
-      <span id="hookBadge" class="badge">Nonaktif</span>
-    </div>
-    <input id="webhook" placeholder="Kosongkan untuk menonaktifkan webhook" />
-    <div class="btn-row">
-      <button class="sec" onclick="saveWebhook(false)">Simpan &amp; Aktifkan</button>
-      <button class="sec" onclick="saveWebhook(true)">Nonaktifkan</button>
-    </div>
-    <div id="hookMsg" class="msg"></div>
-    <hr style="border:none;border-top:1px solid #eef0f4;margin:14px 0;" />
-    <div class="row">
-      <div>
-        <strong style="font-size:14px;">Webhook Internal (Default)</strong>
-        <div id="internalInfo" class="muted" style="margin-top:2px;">Buffer RAM maks 50 pesan (0/50)</div>
+      <!-- Account Switcher -->
+      <div id="acctBar" style="margin-top:12px;padding-top:10px;border-top:1px solid #eef0f4;">
+        <div class="row">
+          <label for="acctSelect" class="muted" style="margin:0;">Akun Aktif:</label>
+          <select id="acctSelect" onchange="switchAccount(this.value)" style="width:auto;min-width:190px;margin:0;padding:5px 8px;font-size:13px;"></select>
+          <button id="toggleAddAcctBtn" class="small sec hidden" onclick="toggleAddAccount()">+ Akun</button>
+        </div>
+        <div id="addAcctBox" class="hidden" style="margin-top:10px;padding:10px;background:#f8fafc;border:1px solid #e3e6eb;border-radius:8px;">
+          <input id="newAcctId" placeholder="ID akun (huruf/angka/_/-, mis. cs_toko)" />
+          <input id="newAcctLabel" placeholder="Label (mis. CS Toko)" />
+          <div class="btn-row">
+            <button onclick="createAccount()">Buat Akun Baru</button>
+            <button class="sec" onclick="rotateToken()">Buat/Reset Token Akun Aktif</button>
+          </div>
+          <div id="acctMsg" class="msg"></div>
+        </div>
       </div>
-      <div class="row" style="gap:8px;">
-        <span id="internalBadge" class="badge">Nonaktif</span>
-        <label class="switch" title="Aktifkan/nonaktifkan webhook internal">
-          <input id="internalSwitch" type="checkbox" onchange="toggleInternalWebhook(this.checked)" />
-          <span class="slider"></span>
-        </label>
+
+      <div class="row" style="margin-top:8px;">
+        <div id="pollInfo" class="muted"></div>
+        <a href="/doc" class="muted">Dokumentasi (/doc)</a>
       </div>
+      <div id="topErr" class="msg err"></div>
     </div>
-    <div class="btn-row">
-      <button class="sec small" onclick="loadInternalWebhook()">Lihat Pesan</button>
-      <button class="sec small" onclick="clearInternalWebhook()">Bersihkan</button>
-    </div>
-    <div id="internalMsg" class="msg"></div>
-    <div id="internalList"></div>
-  </div>
 
-  <div class="card">
-    <div class="row">
-      <h2 style="margin:0;">Pengaturan Grup yang Didengar</h2>
-      <span id="grpModeBadge" class="badge">all</span>
+    <div id="pairCard" class="card hidden">
+      <h2>Tautkan Perangkat (QR atau Nomor HP)</h2>
+      <div id="qrBox" class="muted">Menunggu QR code...</div>
+      <hr style="border:none;border-top:1px solid #eef0f4;margin:16px 0;" />
+      <label for="phone" class="muted">Atau login via nomor HP (contoh: 08123456789 atau 628123456789):</label>
+      <input id="phone" placeholder="08123456789" />
+      <button class="sec" onclick="requestPair()">Minta Kode Pairing</button>
+      <div class="muted">Kode pairing mengikuti masa aktif sesi QR (sekitar 160 detik).</div>
+      <div id="pairCode" class="code hidden"></div>
+      <div id="pairMsg" class="msg"></div>
     </div>
-    <p class="muted">Saring grup yang diproses agar grup trafik tinggi tidak membebani riwayat DB maupun webhook. Pengecekan dilakukan sebelum teks/webhook diproses.</p>
-    <select id="grpMode" style="width:100%;font:inherit;font-size:14px;padding:9px 11px;border-radius:8px;border:1px solid #cfd5de;margin-top:6px;">
-      <option value="all">Semua Grup (all)</option>
-      <option value="allowlist">Hanya Grup Terpilih (allowlist)</option>
-      <option value="none">Tidak Ada Grup / Personal Saja (none)</option>
-    </select>
-    <textarea id="grpAllowlist" placeholder="Satu JID grup per baris, contoh: 1203630xxxxxxxxx@g.us"></textarea>
-    <div class="btn-row">
-      <button onclick="saveGroupFilter()">Simpan Filter Grup</button>
-      <button class="sec" onclick="pickGroups()">Pilih dari Daftar Grup</button>
-    </div>
-    <div id="grpFilterMsg" class="msg"></div>
-    <div id="grpPicker"></div>
-  </div>
 
-  <div class="card">
-    <h2>Kirim Pesan Teks (Personal / Grup)</h2>
-    <input id="to" placeholder="08123456789 atau 1203630xxxx@g.us" />
-    <textarea id="text" placeholder="Tulis pesan teks..."></textarea>
-    <details style="margin-top:8px;">
-      <summary class="muted" style="cursor:pointer;margin-top:0;">Opsi Reply (opsional)</summary>
-      <input id="replyTo" placeholder="ID pesan yang dibalas (reply_to)" />
-      <input id="replySender" placeholder="JID/nomor pengirim asli (wajib di grup utk pesan org lain)" />
-      <input id="replyText" placeholder="Cuplikan teks yang dibalas (opsional)" />
-    </details>
-    <button onclick="sendMsg()">Kirim Pesan</button>
-    <button class="sec" onclick="loadGroups()">Muat Daftar Grup</button>
-    <div id="sendMsgRes" class="msg"></div>
-    <div id="groupsList"></div>
-  </div>
-
-  <div class="card">
-    <h2>Hapus Pesan</h2>
-    <input id="delTo" placeholder="Chat tujuan: 08123456789 atau 1203630xxxx@g.us" />
-    <input id="delMsgId" placeholder="ID pesan (message_id)" />
-    <input id="delSender" placeholder="Pengirim asli (opsional, untuk grup pesan orang lain)" />
-    <label class="muted" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer;">
-      <input id="delFromMe" type="checkbox" checked style="width:auto;margin:0;" />
-      Pesan milik saya sendiri (<code>from_me</code>, khusus Hapus untuk Saya)
-    </label>
-    <div class="btn-row">
-      <button class="sec" onclick="deleteMsg('me')">Hapus untuk Saya</button>
-      <button class="danger" onclick="deleteMsg('everyone')">Hapus untuk Semua</button>
+    <div class="card">
+      <div class="row">
+        <h2 style="margin:0;">Webhook Pesan Masuk (Teks Saja)</h2>
+        <span id="hookBadge" class="badge">Nonaktif</span>
+      </div>
+      <input id="webhook" placeholder="Kosongkan untuk menonaktifkan webhook eksternal" />
+      <div class="btn-row">
+        <button class="sec" onclick="saveWebhook(false)">Simpan &amp; Aktifkan</button>
+        <button class="sec" onclick="saveWebhook(true)">Nonaktifkan</button>
+      </div>
+      <div id="hookMsg" class="msg"></div>
+      <hr style="border:none;border-top:1px solid #eef0f4;margin:14px 0;" />
+      <div class="row">
+        <div>
+          <strong style="font-size:14px;">Webhook Internal (Default)</strong>
+          <div id="internalInfo" class="muted" style="margin-top:2px;">Buffer RAM maks 50 pesan (0/50)</div>
+        </div>
+        <div class="row" style="gap:8px;">
+          <span id="internalBadge" class="badge">Nonaktif</span>
+          <label class="switch" title="Aktifkan/nonaktifkan webhook internal">
+            <input id="internalSwitch" type="checkbox" onchange="toggleInternalWebhook(this.checked)" />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="sec small" onclick="loadInternalWebhook()">Lihat Pesan</button>
+        <button class="sec small" onclick="clearInternalWebhook()">Bersihkan</button>
+      </div>
+      <div id="internalMsg" class="msg"></div>
+      <div id="internalList"></div>
     </div>
-    <div id="delMsgRes" class="msg"></div>
+
+    <div class="card">
+      <div class="row">
+        <h2 style="margin:0;">Pengaturan Grup yang Didengar</h2>
+        <span id="grpModeBadge" class="badge">all</span>
+      </div>
+      <p class="muted">Saring grup yang diproses agar grup trafik tinggi tidak membebani DB maupun webhook.</p>
+      <select id="grpMode">
+        <option value="all">Semua Grup (all)</option>
+        <option value="allowlist">Hanya Grup Terpilih (allowlist)</option>
+        <option value="none">Tidak Ada Grup / Personal Saja (none)</option>
+      </select>
+      <textarea id="grpAllowlist" placeholder="Satu JID grup per baris, contoh: 1203630xxxxxxxxx@g.us"></textarea>
+      <div class="btn-row">
+        <button onclick="saveGroupFilter()">Simpan Filter Grup</button>
+        <button class="sec" onclick="pickGroups()">Pilih dari Daftar Grup</button>
+      </div>
+      <div id="grpFilterMsg" class="msg"></div>
+      <div id="grpPicker"></div>
+    </div>
+
+    <div class="card">
+      <h2>Kirim Pesan Teks (Personal / Grup)</h2>
+      <input id="to" placeholder="08123456789 atau 1203630xxxx@g.us (opsional jika reply_to diisi)" />
+      <textarea id="text" placeholder="Tulis pesan teks..."></textarea>
+      <details style="margin-top:8px;">
+        <summary class="muted" style="cursor:pointer;margin-top:0;">Opsi Reply (opsional)</summary>
+        <input id="replyTo" placeholder="ID pesan yang dibalas (reply_to)" />
+        <input id="replySender" placeholder="JID/nomor pengirim asli (otomatis jika ada di riwayat 7x24j)" />
+        <input id="replyText" placeholder="Cuplikan teks (otomatis jika ada di riwayat 7x24j)" />
+      </details>
+      <button onclick="sendMsg()">Kirim Pesan</button>
+      <button class="sec" onclick="loadGroups()">Muat Daftar Grup</button>
+      <div id="sendMsgRes" class="msg"></div>
+      <div id="groupsList"></div>
+    </div>
+
+    <div class="card">
+      <h2>Hapus Pesan</h2>
+      <input id="delMsgId" placeholder="ID pesan (message_id)" />
+      <input id="delTo" placeholder="Chat tujuan (otomatis jika ada di riwayat 7x24j)" />
+      <input id="delSender" placeholder="Pengirim asli (opsional, grup pesan orang lain)" />
+      <label class="muted" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer;">
+        <input id="delFromMe" type="checkbox" checked style="width:auto;margin:0;" />
+        Pesan milik saya sendiri (khusus Hapus untuk Saya)
+      </label>
+      <div class="btn-row">
+        <button class="sec" onclick="deleteMsg('me')">Hapus untuk Saya</button>
+        <button class="danger" onclick="deleteMsg('everyone')">Hapus untuk Semua</button>
+      </div>
+      <div id="delMsgRes" class="msg"></div>
+    </div>
   </div>
 
   <script>
+    let isMaster = false;
+    let currentAcct = 'default';
     let hookLoaded = false;
     let grpLoaded = false;
     let pollTimer = null;
+
+    function apiFetch(url, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {}, { 'X-Account-ID': currentAcct });
+      return fetch(url, Object.assign({}, opts, { headers }));
+    }
+
+    async function initAuth() {
+      try {
+        const res = await fetch('/auth/check');
+        const d = await res.json();
+        if (d.authenticated) {
+          isMaster = !!d.is_master;
+          if (!isMaster && d.account_id) currentAcct = d.account_id;
+          showApp();
+        } else {
+          showLogin();
+        }
+      } catch (e) {
+        showLogin();
+      }
+    }
+
+    function showLogin() {
+      if (pollTimer) clearTimeout(pollTimer);
+      document.getElementById('loginView').classList.remove('hidden');
+      document.getElementById('appView').classList.add('hidden');
+    }
+
+    async function showApp() {
+      document.getElementById('loginView').classList.add('hidden');
+      document.getElementById('appView').classList.remove('hidden');
+      if (isMaster) {
+        document.getElementById('toggleAddAcctBtn').classList.remove('hidden');
+      } else {
+        document.getElementById('toggleAddAcctBtn').classList.add('hidden');
+      }
+      await loadAccounts();
+      refresh();
+    }
+
+    async function doLogin(e) {
+      e.preventDefault();
+      const key = document.getElementById('loginKey').value.trim();
+      const msg = document.getElementById('loginMsg');
+      msg.textContent = '';
+      const res = await fetch('/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key })
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        msg.textContent = d.error || 'Login gagal';
+        return;
+      }
+      isMaster = !!d.is_master;
+      currentAcct = d.account_id || 'default';
+      document.getElementById('loginKey').value = '';
+      showApp();
+    }
+
+    async function doUILogout() {
+      await fetch('/auth/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      showLogin();
+    }
+
+    async function loadAccounts() {
+      try {
+        const res = await fetch('/accounts');
+        if (res.status === 401) { showLogin(); return; }
+        const d = await res.json();
+        const sel = document.getElementById('acctSelect');
+        sel.innerHTML = '';
+        (d.accounts || []).forEach(a => {
+          const opt = document.createElement('option');
+          opt.value = a.account_id;
+          opt.textContent = a.label + ' (' + a.account_id + ')' + (a.connected ? ' ✓' : '');
+          sel.appendChild(opt);
+        });
+        if (d.accounts && d.accounts.length) {
+          if (!d.accounts.some(a => a.account_id === currentAcct)) {
+            currentAcct = d.accounts[0].account_id;
+          }
+          sel.value = currentAcct;
+        }
+      } catch (e) {}
+    }
+
+    function switchAccount(id) {
+      currentAcct = id;
+      hookLoaded = false;
+      grpLoaded = false;
+      document.getElementById('internalList').innerHTML = '';
+      document.getElementById('grpPicker').innerHTML = '';
+      refresh();
+    }
+
+    function toggleAddAccount() {
+      document.getElementById('addAcctBox').classList.toggle('hidden');
+    }
+
+    async function createAccount() {
+      const id = document.getElementById('newAcctId').value.trim();
+      const label = document.getElementById('newAcctLabel').value.trim();
+      const msg = document.getElementById('acctMsg');
+      msg.className = 'msg';
+      msg.textContent = 'Membuat akun...';
+      const res = await fetch('/accounts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, label })
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        msg.className = 'msg err';
+        msg.textContent = d.error || 'Gagal membuat akun';
+        return;
+      }
+      msg.className = 'msg oktxt';
+      msg.textContent = 'Akun dibuat! Token (simpan sekarang): ' + d.account_token;
+      document.getElementById('newAcctId').value = '';
+      document.getElementById('newAcctLabel').value = '';
+      currentAcct = d.account_id;
+      await loadAccounts();
+      switchAccount(currentAcct);
+    }
+
+    async function rotateToken() {
+      const msg = document.getElementById('acctMsg');
+      const res = await fetch('/accounts/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account_id: currentAcct })
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        msg.className = 'msg err';
+        msg.textContent = d.error || 'Gagal membuat token';
+        return;
+      }
+      msg.className = 'msg oktxt';
+      msg.textContent = 'Token baru (' + d.account_id + '): ' + d.account_token;
+    }
 
     function scheduleNext(isConnected) {
       if (pollTimer) clearTimeout(pollTimer);
@@ -1834,26 +2815,24 @@ const indexHTML = `<!doctype html>
     }
 
     function updateInternalUI(enabled, count, limit) {
-      const sw = document.getElementById('internalSwitch');
+      document.getElementById('internalSwitch').checked = !!enabled;
       const ib = document.getElementById('internalBadge');
-      const info = document.getElementById('internalInfo');
-      sw.checked = !!enabled;
       ib.textContent = enabled ? 'Aktif' : 'Nonaktif';
       ib.className = enabled ? 'badge ok' : 'badge';
-      info.textContent = 'Buffer RAM maks ' + (limit || 50) + ' pesan (' + (count || 0) + '/' + (limit || 50) + ')';
+      document.getElementById('internalInfo').textContent = 'Buffer RAM maks ' + (limit || 50) + ' pesan (' + (count || 0) + '/' + (limit || 50) + ')';
     }
 
     async function refresh() {
       let isConnected = false;
       try {
-        const res = await fetch('/status');
+        const res = await apiFetch('/status');
+        if (res.status === 401) { showLogin(); return; }
         const d = await res.json();
         const badge = document.getElementById('badge');
         const pairCard = document.getElementById('pairCard');
         const logoutBtn = document.getElementById('logoutBtn');
         const jid = document.getElementById('jid');
-        const topErr = document.getElementById('topErr');
-        topErr.textContent = d.last_error || '';
+        document.getElementById('topErr').textContent = d.last_error || '';
         updateHookBadge(!!d.webhook_active);
         updateInternalUI(!!d.webhook_internal_enabled, d.webhook_internal_count || 0, d.webhook_internal_limit || 50);
         if (d.group_listen_mode) {
@@ -1863,86 +2842,68 @@ const indexHTML = `<!doctype html>
             : d.group_listen_mode;
           mb.className = d.group_listen_mode === 'all' ? 'badge' : 'badge ok';
         }
-        if (!grpLoaded) {
-          loadGroupFilter();
-          grpLoaded = true;
-        }
         if (!hookLoaded) {
           document.getElementById('webhook').value = d.webhook_url || '';
           hookLoaded = true;
+        }
+        if (!grpLoaded) {
+          loadGroupFilter();
+          grpLoaded = true;
         }
         if (d.status === 'connected') {
           isConnected = true;
           badge.textContent = 'Terhubung';
           badge.className = 'badge ok';
-          jid.textContent = d.jid ? ('Akun: ' + d.jid) : 'Terhubung';
+          jid.textContent = (d.account_id ? '[' + d.account_id + '] ' : '') + (d.jid || 'Terhubung');
           pairCard.classList.add('hidden');
           logoutBtn.classList.remove('hidden');
         } else if (d.status === 'disconnected') {
           badge.textContent = 'Terputus';
           badge.className = 'badge err';
-          jid.textContent = d.jid ? ('Sesi: ' + d.jid) : 'Koneksi terputus';
-          pairCard.classList.toggle('hidden', !!d.jid);
-          logoutBtn.classList.toggle('hidden', !d.jid);
-        } else {
-          badge.textContent = d.status === 'reconnecting' ? 'Menyambung ulang...' : 'Belum terhubung';
+          jid.textContent = '[' + d.account_id + '] Sesi terputus';
+          pairCard.classList.add('hidden');
+          logoutBtn.classList.remove('hidden');
+        } else if (d.status === 'reconnecting') {
+          badge.textContent = 'Menyambung ulang...';
           badge.className = 'badge warn';
-          jid.textContent = d.jid ? ('Sesi: ' + d.jid) : 'Silakan scan QR atau pakai nomor HP';
-          pairCard.classList.toggle('hidden', !!d.jid);
-          logoutBtn.classList.toggle('hidden', !d.jid);
+          jid.textContent = '[' + d.account_id + '] ' + (d.jid || '');
+          pairCard.classList.add('hidden');
+          logoutBtn.classList.remove('hidden');
+        } else {
+          badge.textContent = 'Belum terhubung';
+          badge.className = 'badge warn';
+          jid.textContent = '[' + d.account_id + '] Scan QR atau masukkan nomor HP';
+          pairCard.classList.remove('hidden');
+          logoutBtn.classList.add('hidden');
           const qrBox = document.getElementById('qrBox');
-          if (d.qr_base64) {
-            qrBox.innerHTML = '<img alt="QR Code" src="data:image/png;base64,' + d.qr_base64 + '" /><div class="muted">Scan dari WhatsApp → Perangkat Tertaut</div>';
-          } else {
-            qrBox.textContent = 'Menunggu QR code dari WhatsApp...';
-          }
+          qrBox.innerHTML = d.qr_base64 ? '<img src="' + d.qr_base64 + '" alt="QR WhatsApp" />' : 'Menunggu QR code...';
           const pc = document.getElementById('pairCode');
-          if (d.pair_code) {
-            pc.textContent = d.pair_code;
-            pc.classList.remove('hidden');
-          } else {
-            pc.classList.add('hidden');
-          }
+          if (d.pair_code) { pc.textContent = d.pair_code; pc.classList.remove('hidden'); }
+          else { pc.classList.add('hidden'); }
         }
       } catch (e) {}
       scheduleNext(isConnected);
     }
 
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) refresh();
-      else if (pollTimer) clearTimeout(pollTimer);
-    });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && !document.getElementById('appView').classList.contains('hidden')) refresh(); });
 
     async function requestPair() {
       const phone = document.getElementById('phone').value.trim();
       const msg = document.getElementById('pairMsg');
       msg.className = 'msg';
-      msg.textContent = 'Meminta kode...';
-      const res = await fetch('/pair', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone })
-      });
+      msg.textContent = 'Meminta kode pairing...';
+      const res = await apiFetch('/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone }) });
       const d = await res.json();
-      if (!res.ok) {
-        msg.className = 'msg err';
-        msg.textContent = d.error || 'Gagal';
-        return;
-      }
-      msg.className = 'msg oktxt';
-      msg.textContent = 'Masukkan kode di atas ke WhatsApp → Perangkat Tertaut → Tautkan dengan nomor telepon.';
-      refresh();
+      if (!res.ok) { msg.className = 'msg err'; msg.textContent = d.error || 'Gagal meminta kode pairing'; return; }
+      msg.className = 'msg oktxt'; msg.textContent = 'Masukkan kode ini di Perangkat Tertaut WhatsApp:';
+      const pc = document.getElementById('pairCode'); pc.textContent = d.pair_code; pc.classList.remove('hidden');
     }
 
     async function saveWebhook(disable) {
       const input = document.getElementById('webhook');
       const url = disable ? '' : input.value.trim();
       const msg = document.getElementById('hookMsg');
-      const res = await fetch('/webhook', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url })
-      });
+      const res = await apiFetch('/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
       const d = await res.json();
       if (res.ok) {
         if (disable) input.value = '';
@@ -1957,29 +2918,17 @@ const indexHTML = `<!doctype html>
 
     async function toggleInternalWebhook(enabled) {
       const msg = document.getElementById('internalMsg');
-      msg.className = 'msg';
-      msg.textContent = 'Menyimpan...';
-      try {
-        const res = await fetch('/webhook/internal/toggle', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled })
-        });
-        const d = await res.json();
-        if (res.ok) {
-          updateInternalUI(!!d.enabled, d.count || 0, d.limit || 50);
-          if (!d.enabled) document.getElementById('internalList').innerHTML = '';
-          msg.className = 'msg oktxt';
-          msg.textContent = d.enabled ? 'Webhook internal diaktifkan.' : 'Webhook internal dinonaktifkan (buffer dikosongkan).';
-        } else {
-          document.getElementById('internalSwitch').checked = !enabled;
-          msg.className = 'msg err';
-          msg.textContent = d.error || 'Gagal mengubah status.';
-        }
-      } catch (e) {
+      const res = await apiFetch('/webhook/internal/toggle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) });
+      const d = await res.json();
+      if (res.ok) {
+        updateInternalUI(!!d.enabled, d.count || 0, d.limit || 50);
+        if (!d.enabled) document.getElementById('internalList').innerHTML = '';
+        msg.className = 'msg oktxt';
+        msg.textContent = d.enabled ? 'Webhook internal diaktifkan.' : 'Webhook internal dinonaktifkan.';
+      } else {
         document.getElementById('internalSwitch').checked = !enabled;
         msg.className = 'msg err';
-        msg.textContent = 'Gagal terhubung ke server.';
+        msg.textContent = d.error || 'Gagal mengubah status.';
       }
     }
 
@@ -1987,145 +2936,93 @@ const indexHTML = `<!doctype html>
       const msg = document.getElementById('internalMsg');
       const box = document.getElementById('internalList');
       box.innerHTML = '';
-      try {
-        const res = await fetch('/webhook/internal');
-        const d = await res.json();
-        if (!res.ok) {
-          msg.className = 'msg err';
-          msg.textContent = d.error || 'Gagal memuat pesan.';
-          return;
-        }
-        updateInternalUI(!!d.enabled, d.count || 0, d.limit || 50);
-        if (!d.items || !d.items.length) {
-          msg.className = 'msg';
-          msg.textContent = d.enabled ? 'Belum ada pesan teks masuk di buffer.' : 'Webhook internal sedang nonaktif.';
-          return;
-        }
-        msg.textContent = '';
-        d.items.forEach(item => {
-          const el = document.createElement('div');
-          el.className = 'hook-item';
-          const hdr = document.createElement('strong');
-          hdr.textContent = (item.sender_name || item.from) + (item.is_group ? ' [Grup]' : '') + ' · ' + item.timestamp;
-          const meta = document.createElement('div');
-          meta.className = 'muted';
-          meta.style.marginTop = '2px';
-          meta.textContent = 'chat: ' + item.chat + ' | from: ' + item.from;
-          const txt = document.createElement('div');
-          txt.style.marginTop = '4px';
-          txt.textContent = item.text;
-          el.appendChild(hdr);
-          el.appendChild(meta);
-          el.appendChild(txt);
-          box.appendChild(el);
-        });
-      } catch (e) {
-        msg.className = 'msg err';
-        msg.textContent = 'Gagal memuat pesan.';
+      const res = await apiFetch('/webhook/internal');
+      const d = await res.json();
+      if (!res.ok) { msg.className = 'msg err'; msg.textContent = d.error || 'Gagal memuat pesan.'; return; }
+      updateInternalUI(!!d.enabled, d.count || 0, d.limit || 50);
+      if (!d.items || !d.items.length) {
+        msg.className = 'msg';
+        msg.textContent = d.enabled ? 'Belum ada pesan teks masuk di buffer.' : 'Webhook internal sedang nonaktif.';
+        return;
       }
+      msg.textContent = '';
+      d.items.forEach(item => {
+        const el = document.createElement('div');
+        el.className = 'hook-item';
+        const hdr = document.createElement('strong');
+        hdr.textContent = (item.sender_name || item.from) + (item.is_group ? ' [Grup]' : '') + ' · ' + item.timestamp;
+        const meta = document.createElement('div');
+        meta.className = 'muted';
+        meta.textContent = 'id: ' + item.id + ' | chat: ' + item.chat;
+        const txt = document.createElement('div');
+        txt.style.marginTop = '4px';
+        txt.textContent = item.text;
+        el.appendChild(hdr); el.appendChild(meta); el.appendChild(txt);
+        box.appendChild(el);
+      });
     }
 
     async function clearInternalWebhook() {
-      const msg = document.getElementById('internalMsg');
-      try {
-        const res = await fetch('/webhook/internal', { method: 'DELETE' });
-        const d = await res.json();
-        if (res.ok) {
-          updateInternalUI(!!d.enabled, 0, d.limit || 50);
-          document.getElementById('internalList').innerHTML = '';
-          msg.className = 'msg oktxt';
-          msg.textContent = 'Buffer webhook internal dibersihkan.';
-        } else {
-          msg.className = 'msg err';
-          msg.textContent = d.error || 'Gagal membersihkan buffer.';
-        }
-      } catch (e) {
-        msg.className = 'msg err';
-        msg.textContent = 'Gagal membersihkan buffer.';
+      const res = await apiFetch('/webhook/internal', { method: 'DELETE' });
+      const d = await res.json();
+      if (res.ok) {
+        updateInternalUI(!!d.enabled, 0, d.limit || 50);
+        document.getElementById('internalList').innerHTML = '';
+        document.getElementById('internalMsg').className = 'msg oktxt';
+        document.getElementById('internalMsg').textContent = 'Buffer dibersihkan.';
       }
     }
 
     async function loadGroupFilter() {
-      try {
-        const res = await fetch('/settings/groups');
-        const d = await res.json();
-        if (!res.ok) return;
-        document.getElementById('grpMode').value = d.mode || 'all';
-        document.getElementById('grpAllowlist').value = (d.groups || []).join('\n');
-      } catch (e) {}
+      const res = await apiFetch('/settings/groups');
+      if (!res.ok) return;
+      const d = await res.json();
+      document.getElementById('grpMode').value = d.mode || 'all';
+      document.getElementById('grpAllowlist').value = (d.groups || []).join('\n');
     }
 
     async function saveGroupFilter() {
       const mode = document.getElementById('grpMode').value;
-      const lines = document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean);
+      const groups = document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean);
       const msg = document.getElementById('grpFilterMsg');
-      msg.className = 'msg';
-      msg.textContent = 'Menyimpan...';
-      try {
-        const res = await fetch('/settings/groups', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode, groups: lines })
-        });
-        const d = await res.json();
-        if (!res.ok) {
-          msg.className = 'msg err';
-          msg.textContent = d.error || 'Gagal menyimpan filter grup.';
-          return;
-        }
-        document.getElementById('grpAllowlist').value = (d.groups || []).join('\n');
-        const mb = document.getElementById('grpModeBadge');
-        mb.textContent = d.mode === 'allowlist' ? 'allowlist (' + (d.groups || []).length + ')' : d.mode;
-        mb.className = d.mode === 'all' ? 'badge' : 'badge ok';
-        msg.className = 'msg oktxt';
-        msg.textContent = 'Filter grup disimpan: mode ' + d.mode + ' (' + (d.groups || []).length + ' grup).';
-      } catch (e) {
-        msg.className = 'msg err';
-        msg.textContent = 'Gagal terhubung ke server.';
-      }
+      const res = await apiFetch('/settings/groups', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode, groups }) });
+      const d = await res.json();
+      if (!res.ok) { msg.className = 'msg err'; msg.textContent = d.error || 'Gagal menyimpan filter.'; return; }
+      document.getElementById('grpAllowlist').value = (d.groups || []).join('\n');
+      const mb = document.getElementById('grpModeBadge');
+      mb.textContent = d.mode === 'allowlist' ? 'allowlist (' + (d.groups || []).length + ')' : d.mode;
+      mb.className = d.mode === 'all' ? 'badge' : 'badge ok';
+      msg.className = 'msg oktxt';
+      msg.textContent = 'Filter grup disimpan: mode ' + d.mode + ' (' + (d.groups || []).length + ' grup).';
     }
 
     async function pickGroups() {
       const box = document.getElementById('grpPicker');
       box.innerHTML = '<div class="muted">Memuat daftar grup...</div>';
-      try {
-        const res = await fetch('/groups');
-        const d = await res.json();
-        if (!res.ok) {
-          box.innerHTML = '<div class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>';
-          return;
-        }
-        const selected = new Set(document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean));
-        box.innerHTML = '';
-        if (!d.groups || !d.groups.length) {
-          box.innerHTML = '<div class="muted">Tidak ada grup ditemukan.</div>';
-          return;
-        }
-        d.groups.forEach(g => {
-          const row = document.createElement('label');
-          row.className = 'group-item';
-          row.style.display = 'flex';
-          row.style.alignItems = 'center';
-          row.style.gap = '8px';
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.style.width = 'auto';
-          cb.style.margin = '0';
-          cb.checked = selected.has(g.jid);
-          cb.onchange = () => {
-            const cur = new Set(document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean));
-            if (cb.checked) cur.add(g.jid); else cur.delete(g.jid);
-            document.getElementById('grpAllowlist').value = Array.from(cur).join('\n');
-          };
-          const txt = document.createElement('span');
-          txt.textContent = g.name + ' (' + g.jid + ')';
-          row.appendChild(cb);
-          row.appendChild(txt);
-          box.appendChild(row);
-        });
-      } catch (e) {
-        box.innerHTML = '<div class="msg err">Gagal memuat daftar grup.</div>';
-      }
+      const res = await apiFetch('/groups');
+      const d = await res.json();
+      if (!res.ok) { box.innerHTML = '<div class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>'; return; }
+      const selected = new Set(document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean));
+      box.innerHTML = '';
+      (d.groups || []).forEach(g => {
+        const row = document.createElement('label');
+        row.className = 'group-item';
+        row.style.display = 'flex';
+        row.style.alignItems = 'center';
+        row.style.gap = '8px';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox'; cb.style.width = 'auto'; cb.style.margin = '0';
+        cb.checked = selected.has(g.jid);
+        cb.onchange = () => {
+          const cur = new Set(document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean));
+          if (cb.checked) cur.add(g.jid); else cur.delete(g.jid);
+          document.getElementById('grpAllowlist').value = Array.from(cur).join('\n');
+        };
+        const txt = document.createElement('span');
+        txt.textContent = g.name + ' (' + g.jid + ')';
+        row.appendChild(cb); row.appendChild(txt);
+        box.appendChild(row);
+      });
     }
 
     async function sendMsg() {
@@ -2135,101 +3032,58 @@ const indexHTML = `<!doctype html>
       const reply_sender = document.getElementById('replySender').value.trim();
       const reply_text = document.getElementById('replyText').value;
       const out = document.getElementById('sendMsgRes');
-      out.className = 'msg';
-      out.textContent = 'Mengirim...';
+      out.className = 'msg'; out.textContent = 'Mengirim...';
       const payload = { to, text };
       if (reply_to) payload.reply_to = reply_to;
       if (reply_sender) payload.reply_sender = reply_sender;
       if (reply_text) payload.reply_text = reply_text;
-      const res = await fetch('/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
+      const res = await apiFetch('/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       const d = await res.json();
-      if (!res.ok) {
-        out.className = 'msg err';
-        out.textContent = d.error || 'Gagal kirim';
-        return;
-      }
+      if (!res.ok) { out.className = 'msg err'; out.textContent = d.error || 'Gagal kirim'; return; }
       out.className = 'msg oktxt';
       out.textContent = 'Terkirim ke ' + d.to + ' (ID: ' + d.id + ')';
       document.getElementById('text').value = '';
     }
 
     async function deleteMsg(mode) {
-      const to = document.getElementById('delTo').value.trim();
       const message_id = document.getElementById('delMsgId').value.trim();
+      const to = document.getElementById('delTo').value.trim();
       const sender = document.getElementById('delSender').value.trim();
       const from_me = document.getElementById('delFromMe').checked;
       const out = document.getElementById('delMsgRes');
-      out.className = 'msg';
-      out.textContent = 'Memproses...';
+      out.className = 'msg'; out.textContent = 'Memproses...';
       const endpoint = mode === 'everyone' ? '/delete/everyone' : '/delete/me';
-      const payload = mode === 'everyone'
-        ? { to, message_id, sender }
-        : { to, message_id, from_me, sender };
-      try {
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const d = await res.json();
-        if (!res.ok) {
-          out.className = 'msg err';
-          out.textContent = d.error || 'Gagal menghapus pesan';
-          return;
-        }
-        out.className = 'msg oktxt';
-        out.textContent = mode === 'everyone'
-          ? 'Berhasil hapus untuk semua orang (target: ' + d.target_message_id + ')'
-          : 'Berhasil hapus untuk saya (target: ' + d.target_message_id + ')';
-      } catch (e) {
-        out.className = 'msg err';
-        out.textContent = 'Gagal terhubung ke server.';
-      }
+      const payload = mode === 'everyone' ? { to, message_id, sender } : { to, message_id, from_me, sender };
+      const res = await apiFetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const d = await res.json();
+      if (!res.ok) { out.className = 'msg err'; out.textContent = d.error || 'Gagal menghapus'; return; }
+      out.className = 'msg oktxt';
+      out.textContent = (mode === 'everyone' ? 'Hapus untuk semua berhasil' : 'Hapus untuk saya berhasil') + ' (' + d.target_message_id + ')';
     }
 
     async function loadGroups() {
       const box = document.getElementById('groupsList');
       box.innerHTML = '<div class="muted">Memuat grup...</div>';
-      const res = await fetch('/groups');
+      const res = await apiFetch('/groups');
       const d = await res.json();
-      if (!res.ok) {
-        box.innerHTML = '<div class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>';
-        return;
-      }
-      if (!d.groups.length) {
-        box.innerHTML = '<div class="muted">Tidak ada grup ditemukan.</div>';
-        return;
-      }
-      box.innerHTML = '<div class="muted">Klik grup untuk mengisi kolom tujuan:</div>';
-      d.groups.forEach(g => {
-        const div = document.createElement('div');
-        div.className = 'group-item';
-        div.textContent = g.name + ' (' + g.jid + ')';
-        div.onclick = () => { document.getElementById('to').value = g.jid; };
-        box.appendChild(div);
+      if (!res.ok) { box.innerHTML = '<div class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>'; return; }
+      box.innerHTML = '';
+      (d.groups || []).forEach(g => {
+        const el = document.createElement('div');
+        el.className = 'group-item';
+        el.textContent = g.name + ' (' + g.jid + ')';
+        el.onclick = () => { document.getElementById('to').value = g.jid; };
+        box.appendChild(el);
       });
     }
 
     async function doLogout() {
-      if (!confirm('Logout dan hapus sesi saat ini?')) return;
-      const res = await fetch('/logout', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' }
-      });
-      const d = await res.json();
-      if (d.warning) {
-        alert(d.warning);
-      } else if (!res.ok) {
-        alert(d.error || 'Gagal logout');
-      }
-      refresh();
+      if (!confirm('Logout sesi WhatsApp untuk akun ' + currentAcct + '?')) return;
+      const res = await apiFetch('/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      if (res.ok) { refresh(); loadAccounts(); }
     }
 
-    refresh();
+    initAuth();
   </script>
 </body>
 </html>
@@ -2244,163 +3098,112 @@ const docHTML = `<!doctype html>
   <style>
     :root { color-scheme: light; }
     * { box-sizing: border-box; }
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 28px auto; padding: 0 16px; background: #f6f7f9; color: #181a1f; line-height: 1.55; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 780px; margin: 28px auto; padding: 0 16px 40px; background: #f6f7f9; color: #181a1f; line-height: 1.55; }
     .card { background: #fff; border: 1px solid #e3e6eb; border-radius: 12px; padding: 20px; margin-bottom: 14px; }
     h1 { font-size: 22px; margin: 0 0 6px; }
     h2 { font-size: 16px; margin: 0 0 10px; }
-    p, li { font-size: 14px; }
-    ul, ol { padding-left: 20px; margin: 6px 0; }
     a { color: #2563eb; text-decoration: none; }
     a:hover { text-decoration: underline; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #e6e9ef; vertical-align: top; }
-    th { background: #f6f7f9; }
-    code { background: #f1f3f6; padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
-    pre { background: #181a1f; color: #f3f4f6; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 12.5px; line-height: 1.45; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e8ecf2; vertical-align: top; }
+    th { background: #f8fafc; font-weight: 600; }
+    code { background: #f1f3f6; padding: 2px 5px; border-radius: 4px; font-size: 12.5px; }
+    pre { background: #181a1f; color: #f3f4f6; padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-size: 12.5px; line-height: 1.45; }
     pre code { background: none; color: inherit; padding: 0; border-radius: 0; font-size: inherit; }
-    .muted { font-size: 12px; color: #5b6472; }
+    .muted { font-size: 12.5px; color: #5b6472; }
+    .top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="row">
+    <div class="top">
       <div>
         <h1>Dokumentasi WA Gateway Slim</h1>
-        <div class="muted">Host aktif: <code id="host">...</code></div>
+        <div class="muted">Multi-akun persisten, teks saja, hemat RAM &amp; SQLite terpisah — Host: <code id="host"></code></div>
       </div>
-      <a href="/">← Kembali ke Dashboard</a>
+      <a href="/">&larr; Kembali ke Dashboard</a>
     </div>
   </div>
 
   <div class="card">
-    <h2>1. Cara Penggunaan Cepat</h2>
-    <ol>
-      <li>Buka halaman utama (<code>/</code>), lalu login menggunakan Basic Auth (username bebas, password = nilai env <code>API_KEY</code>).</li>
-      <li>Jika status <strong>Belum terhubung</strong>, scan <strong>QR Code</strong> atau masukkan nomor HP (<code>08...</code> atau <code>628...</code>) lalu tekan <strong>Minta Kode Pairing</strong>.</li>
-      <li>Setelah <strong>Terhubung</strong>, gunakan form <strong>Kirim Pesan Teks</strong> untuk tes kirim ke nomor personal atau grup (klik <strong>Muat Daftar Grup</strong> untuk mengambil JID <code>@g.us</code>).</li>
-      <li><em>Opsional:</em> gunakan <strong>Webhook Eksternal</strong> (URL tujuan) atau aktifkan switch <strong>Webhook Internal (Default)</strong> untuk menampung hingga 50 pesan teks masuk terbaru di RAM (tidak disimpan ke SQLite). Keduanya bisa aktif bersamaan atau dimatikan untuk menghemat resource.</li>
-    </ol>
-    <p class="muted">Dashboard otomatis memeriksa <code>/status</code> tiap 5 detik saat pairing, melambat menjadi tiap 30 detik saat sudah terhubung, dan berhenti sementara saat tab browser tidak aktif.</p>
-  </div>
-
-  <div class="card">
-    <h2>2. Autentikasi &amp; Header</h2>
+    <h2>1. Autentikasi (Tanpa Popup Username)</h2>
     <ul>
-      <li>Semua endpoint (termasuk <code>/</code> dan <code>/doc</code>) memakai <strong>HTTP Basic Auth</strong>: username bebas (mis. <code>admin</code>), password = <code>API_KEY</code>.</li>
-      <li>Semua request <code>POST</code> wajib mengirim header <code>Content-Type: application/json</code> (batas body 64 KB).</li>
+      <li><strong>Web UI (<code>/</code>):</strong> login langsung di dalam halaman cukup memakai <strong><code>API_KEY</code></strong> / <strong><code>MASTER_API_KEY</code></strong> atau <strong><code>account_token</code></strong> (tanpa username &amp; tanpa popup alert browser).</li>
+      <li><strong>API (Header Bearer — disarankan):</strong> <code>Authorization: Bearer &lt;TOKEN&gt;</code>.</li>
+      <li><strong>Master key + penanda akun:</strong> gunakan <code>MASTER_API_KEY</code> (fallback ke <code>API_KEY</code>) bersama header <code>X-Account-ID: &lt;id&gt;</code> atau query <code>?account_id=&lt;id&gt;</code>. Bila tidak diisi, otomatis ke akun <code>default</code>.</li>
+      <li><strong>Token per akun:</strong> <code>account_token</code> (dari <code>POST /accounts</code> atau <code>POST /accounts/token</code>) otomatis terkunci ke akun tersebut.</li>
+      <li>Semua <code>POST</code> wajib mengirim <code>Content-Type: application/json</code> (batas body 64 KB).</li>
     </ul>
   </div>
 
   <div class="card">
-    <h2>3. Daftar Endpoint API</h2>
+    <h2>2. Daftar Endpoint API</h2>
     <table>
       <thead>
         <tr><th>Method</th><th>Path</th><th>Keterangan</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>GET</code></td><td><code>/</code></td><td>Web UI (status, QR/pairing, webhook, kirim pesan, daftar grup)</td></tr>
-        <tr><td><code>GET</code></td><td><code>/doc</code></td><td>Halaman dokumentasi ini</td></tr>
-        <tr><td><code>GET</code></td><td><code>/status</code></td><td>Status koneksi, JID akun, QR base64, kode pairing, dan status webhook</td></tr>
+        <tr><td><code>POST</code></td><td><code>/auth/login</code></td><td>Login Web UI (<code>{"key":"..."}</code>) — set cookie <code>HttpOnly</code></td></tr>
+        <tr><td><code>POST</code></td><td><code>/auth/logout</code></td><td>Hapus sesi login Web UI</td></tr>
+        <tr><td><code>GET</code></td><td><code>/accounts</code></td><td>Daftar akun terdaftar (master melihat semua, account token hanya miliknya)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/accounts</code></td><td>Buat akun baru (master only): <code>{"id":"cs_toko","label":"CS Toko"}</code></td></tr>
+        <tr><td><code>POST</code></td><td><code>/accounts/token</code></td><td>Buat / rotasi <code>account_token</code> (master only)</td></tr>
+        <tr><td><code>DELETE</code></td><td><code>/accounts?account_id=...</code></td><td>Hapus akun non-default (master only)</td></tr>
+        <tr><td><code>GET</code></td><td><code>/status</code></td><td>Status koneksi, <code>account_id</code>, <code>account_jid</code>, QR, pairing code, webhook, riwayat, filter grup</td></tr>
         <tr><td><code>POST</code></td><td><code>/pair</code></td><td>Minta kode pairing 8 karakter: <code>{"phone":"08123456789"}</code></td></tr>
-        <tr><td><code>POST</code></td><td><code>/webhook</code></td><td>Aktifkan / nonaktifkan webhook eksternal: <code>{"url":"https://..."}</code> atau <code>{"url":""}</code></td></tr>
-        <tr><td><code>GET</code></td><td><code>/webhook/internal</code></td><td>Ambil status &amp; isi buffer webhook internal (maks 50 pesan terbaru di RAM)</td></tr>
-        <tr><td><code>DELETE</code></td><td><code>/webhook/internal</code></td><td>Kosongkan buffer webhook internal</td></tr>
-        <tr><td><code>POST</code></td><td><code>/webhook/internal/toggle</code></td><td>Switch ON/OFF webhook internal: <code>{"enabled":true}</code> atau <code>{"enabled":false}</code></td></tr>
-        <tr><td><code>GET</code></td><td><code>/groups</code></td><td>Daftar grup WA yang diikuti (<code>name</code> dan <code>jid</code>)</td></tr>
-        <tr><td><code>GET</code></td><td><code>/messages</code></td><td>Riwayat pesan teks 7&times;24 jam dari <code>messages.db</code> (query opsional: <code>chat</code>, <code>limit</code> maks 200)</td></tr>
-        <tr><td><code>GET</code></td><td><code>/settings/groups</code></td><td>Baca mode &amp; allowlist grup yang didengar</td></tr>
-        <tr><td><code>POST</code></td><td><code>/settings/groups</code></td><td>Atur filter grup: <code>{"mode":"allowlist","groups":["1203630...@g.us"]}</code> (<code>all</code> / <code>allowlist</code> / <code>none</code>)</td></tr>
-        <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim pesan teks (opsional <code>reply_to</code>, <code>reply_sender</code>, <code>reply_text</code> untuk reply)</td></tr>
-        <tr><td><code>POST</code></td><td><code>/delete/everyone</code></td><td>Hapus pesan untuk semua orang (revoke)</td></tr>
-        <tr><td><code>POST</code></td><td><code>/delete/me</code></td><td>Hapus pesan untuk saya sendiri (app state sync)</td></tr>
-        <tr><td><code>POST</code></td><td><code>/logout</code></td><td>Logout &amp; reset sesi lokal (kembali ke pairing QR)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/webhook</code></td><td>Set / nonaktifkan webhook eksternal</td></tr>
+        <tr><td><code>GET/DELETE</code></td><td><code>/webhook/internal</code></td><td>Baca / bersihkan buffer webhook internal (maks 50 pesan di RAM)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/webhook/internal/toggle</code></td><td>Switch ON/OFF webhook internal: <code>{"enabled":true}</code></td></tr>
+        <tr><td><code>GET/POST</code></td><td><code>/settings/groups</code></td><td>Filter grup yang didengar (<code>all</code> / <code>allowlist</code> / <code>none</code>)</td></tr>
+        <tr><td><code>GET</code></td><td><code>/groups</code></td><td>Daftar grup WA yang diikuti akun aktif</td></tr>
+        <tr><td><code>GET</code></td><td><code>/messages</code></td><td>Riwayat teks 7&times;24 jam (query: <code>chat</code>, <code>limit</code> maks 200)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim pesan teks; untuk reply cukup <code>reply_to</code> + <code>text</code></td></tr>
+        <tr><td><code>POST</code></td><td><code>/delete/everyone</code></td><td>Hapus untuk semua orang (revoke); cukup <code>message_id</code> bila di riwayat</td></tr>
+        <tr><td><code>POST</code></td><td><code>/delete/me</code></td><td>Hapus untuk saya (app state sync); cukup <code>message_id</code> bila di riwayat</td></tr>
+        <tr><td><code>POST</code></td><td><code>/logout</code></td><td>Logout sesi WhatsApp akun aktif</td></tr>
       </tbody>
     </table>
   </div>
 
   <div class="card">
-    <h2>4. Contoh Request API</h2>
-    <p><strong>Kirim pesan personal (format <code>08...</code> otomatis diubah ke <code>628...</code>):</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/send \
+    <h2>3. Contoh Request API</h2>
+    <p><strong>Kirim pesan memakai <code>account_token</code>:</strong></p>
+    <pre><code class="ex">curl -X POST {{HOST}}/send \
+  -H "Authorization: Bearer wa_acc_xxxxxxxx" \
   -H "Content-Type: application/json" \
-  -d '{"to":"08123456789","text":"Halo dari WA Gateway"}'</code></pre>
-    <p><strong>Kirim pesan ke grup:</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/send \
-  -H "Content-Type: application/json" \
-  -d '{"to":"1203630xxxxxxxxx@g.us","text":"Halo grup!"}'</code></pre>
-    <p><strong>Cek status koneksi:</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" {{HOST}}/status</code></pre>
-    <p><strong>Nonaktifkan webhook eksternal:</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/webhook \
-  -H "Content-Type: application/json" \
-  -d '{"url":""}'</code></pre>
-    <p><strong>Aktifkan / nonaktifkan webhook internal (switch):</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/webhook/internal/toggle \
-  -H "Content-Type: application/json" \
-  -d '{"enabled":true}'</code></pre>
-    <p><strong>Reply pesan teks (cukup <code>reply_to</code> — <code>to</code>, <code>reply_sender</code>, dan <code>reply_text</code> otomatis diisi dari riwayat 7&times;24 jam):</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/send \
+  -d '{"to":"08123456789","text":"Halo dari akun CS"}'</code></pre>
+    <p><strong>Kirim pesan memakai master key + <code>X-Account-ID</code>:</strong></p>
+    <pre><code class="ex">curl -X POST {{HOST}}/send \
+  -H "Authorization: Bearer &lt;API_KEY&gt;" \
+  -H "X-Account-ID: default" \
   -H "Content-Type: application/json" \
   -d '{"reply_to":"3EB0...","text":"Siap, lanjut!"}'</code></pre>
-    <p><strong>Lihat riwayat teks 7&times;24 jam:</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" "{{HOST}}/messages?limit=20"</code></pre>
-    <p><strong>Hapus untuk semua orang (revoke):</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/delete/everyone \
+    <p><strong>Buat akun baru (master only):</strong></p>
+    <pre><code class="ex">curl -X POST {{HOST}}/accounts \
+  -H "Authorization: Bearer &lt;API_KEY&gt;" \
   -H "Content-Type: application/json" \
-  -d '{"to":"08123456789","message_id":"3EB0..."}'</code></pre>
-    <p><strong>Hapus untuk saya:</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/delete/me \
-  -H "Content-Type: application/json" \
-  -d '{"to":"08123456789","message_id":"3EB0...","from_me":true}'</code></pre>
-    <p><strong>Lihat pesan di webhook internal:</strong></p>
-    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" {{HOST}}/webhook/internal</code></pre>
+  -d '{"id":"cs_toko","label":"CS Toko"}'</code></pre>
   </div>
 
   <div class="card">
-    <h2>5. Format Payload Webhook Masuk</h2>
-    <p>Hanya pesan teks chat pribadi &amp; grup yang diteruskan (gambar, stiker, status WA, dan newsletter diabaikan). Percobaan kirim ulang 3&times; (jeda 0s, 2s, 5s); status non-2xx dianggap gagal.</p>
-    <pre><code>{
-  "id": "3EB0...",
-  "from": "628123456789@s.whatsapp.net",
-  "chat": "1203630xxxxxxxxx@g.us",
-  "sender_name": "Budi",
-  "is_group": true,
-  "text": "Halo",
-  "timestamp": "2026-12-31T02:00:00Z"
-}</code></pre>
-    <p class="muted">Pada chat pribadi, <code>@lid</code> otomatis dipetakan ke nomor HP bila tersedia.</p>
-  </div>
-
-  <div class="card">
-    <h2>6. Environment Variables (Railway)</h2>
+    <h2>4. Environment Variables (Railway)</h2>
     <table>
       <thead>
         <tr><th>Variabel</th><th>Wajib</th><th>Keterangan</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>API_KEY</code></td><td>Ya</td><td>Password Basic Auth. Server menolak start jika kosong.</td></tr>
-        <tr><td><code>DB_PATH</code></td><td>Tidak</td><td>Lokasi SQLite sesi (default <code>/data/session.db</code> jika folder <code>/data</code> ada).</td></tr>
-        <tr><td><code>PORT</code></td><td>Tidak</td><td>Port HTTP (default <code>8080</code>).</td></tr>
-        <tr><td><code>WEBHOOK_URL</code></td><td>Tidak</td><td>URL webhook eksternal awal. Bila diisi, menimpa nilai dari Web UI tiap restart.</td></tr>
-        <tr><td><code>WEBHOOK_INTERNAL</code></td><td>Tidak</td><td><code>true</code>/<code>false</code> untuk status awal webhook internal (default <code>false</code>, menimpa switch Web UI tiap restart).</td></tr>
-        <tr><td><code>HISTORY_TTL_HOURS</code></td><td>Tidak</td><td>Lama simpan riwayat pesan teks di <code>messages.db</code> dalam jam (default <code>168</code> = 7&times;24 jam; <code>0</code> = nonaktif).</td></tr>
-        <tr><td><code>ALLOWED_GROUPS</code></td><td>Tidak</td><td>Filter grup awal: <code>all</code>, <code>none</code>, atau daftar JID dipisah koma (menimpa pengaturan Web UI tiap restart).</td></tr>
-        <tr><td><code>DEVICE_NAME</code></td><td>Tidak</td><td>Nama perangkat di <em>Perangkat Tertaut</em> (default <code>Chrome (Linux)</code>).</td></tr>
-        <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, <code>OPERA</code>, <code>IPAD</code>, atau <code>ANDROID_TABLET</code>.</td></tr>
+        <tr><td><code>API_KEY</code></td><td>Ya*</td><td>Kunci master default (kompatibel penuh dengan deploy lama).</td></tr>
+        <tr><td><code>MASTER_API_KEY</code></td><td>Tidak</td><td>Opsional, menimpa <code>API_KEY</code> sebagai master key bila diisi.</td></tr>
+        <tr><td><code>MAX_ACCOUNTS</code></td><td>Tidak</td><td>Batas jumlah akun maksimum (default <code>5</code>).</td></tr>
+        <tr><td><code>DB_PATH</code></td><td>Tidak</td><td>Lokasi <code>session.db</code> (default <code>/data/session.db</code>).</td></tr>
+        <tr><td><code>HISTORY_TTL_HOURS</code></td><td>Tidak</td><td>Lama simpan riwayat teks (default <code>168</code> = 7&times;24 jam; <code>0</code> = nonaktif).</td></tr>
+        <tr><td><code>WEBHOOK_URL</code></td><td>Tidak</td><td>Webhook eksternal awal akun <code>default</code>.</td></tr>
+        <tr><td><code>WEBHOOK_INTERNAL</code></td><td>Tidak</td><td><code>true</code>/<code>false</code> webhook internal awal akun <code>default</code>.</td></tr>
+        <tr><td><code>ALLOWED_GROUPS</code></td><td>Tidak</td><td>Filter grup awal akun <code>default</code> (<code>all</code> / <code>none</code> / daftar JID).</td></tr>
+        <tr><td><code>DEVICE_NAME</code></td><td>Tidak</td><td>Nama perangkat default (default <code>Chrome (Linux)</code>).</td></tr>
+        <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, <code>OPERA</code>, <code>IPAD</code>, <code>ANDROID_TABLET</code>.</td></tr>
       </tbody>
     </table>
-    <p class="muted">Perubahan <code>DEVICE_NAME</code> / <code>DEVICE_PLATFORM</code> hanya berlaku untuk pairing baru.</p>
-  </div>
-
-  <div class="card">
-    <h2>7. Rencana Mendatang (Belum Dieksekusi)</h2>
-    <p>Untuk persiapan migrasi ke <strong>multiple persistent logins</strong> (multi-akun), rencananya setiap request API dan payload webhook akan diberi penanda akun eksplisit. Detail lengkap tersedia di <code>ROADMAP.md</code> pada repo.</p>
-    <ul>
-      <li><code>MASTER_API_KEY</code> untuk manajemen akun (<code>/accounts</code>) dan <code>account_token</code> unik per akun (<code>Authorization: Bearer &lt;token&gt;</code>) atau header <code>X-Account-ID</code>.</li>
-      <li>Penambahan <code>account_id</code> dan <code>account_jid</code> pada setiap respons API dan payload webhook.</li>
-      <li>Arsitektur multi-session memakai satu SQLite container (<code>container.GetAllDevices()</code>) dengan isolasi reconnect, watchdog, dan buffer webhook per akun.</li>
-    </ul>
   </div>
 
   <script>
