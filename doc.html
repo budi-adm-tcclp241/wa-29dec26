@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Dokumentasi — WA Gateway Slim</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="doc">
+  <div class="card">
+    <div class="top">
+      <div>
+        <h1>Dokumentasi WA Gateway Slim</h1>
+        <div class="muted">Multi-akun persisten, teks saja, hemat RAM &amp; SQLite terpisah — Host: <code id="host"></code></div>
+      </div>
+      <a href="/">&larr; Kembali ke Dashboard</a>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>1. Autentikasi (Tanpa Popup Username)</h2>
+    <ul>
+      <li><strong>Web UI (<code>/</code>):</strong> login langsung di dalam halaman cukup memakai <strong><code>API_KEY</code></strong> / <strong><code>MASTER_API_KEY</code></strong> atau <strong><code>account_token</code></strong> (tanpa username &amp; tanpa popup alert browser).</li>
+      <li><strong>API (Header Bearer — disarankan):</strong> <code>Authorization: Bearer &lt;TOKEN&gt;</code>.</li>
+      <li><strong>Master key + penanda akun:</strong> gunakan <code>MASTER_API_KEY</code> (fallback ke <code>API_KEY</code>) bersama header <code>X-Account-ID: &lt;id&gt;</code> atau query <code>?account_id=&lt;id&gt;</code>. Bila tidak diisi, otomatis ke akun <code>default</code>.</li>
+      <li><strong>Token per akun:</strong> <code>account_token</code> (dari <code>POST /accounts</code> atau <code>POST /accounts/token</code>) otomatis terkunci ke akun tersebut.</li>
+      <li>Semua <code>POST</code> wajib mengirim <code>Content-Type: application/json</code> (batas body 64 KB).</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>2. Daftar Endpoint API</h2>
+    <table>
+      <thead>
+        <tr><th>Method</th><th>Path</th><th>Keterangan</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>POST</code></td><td><code>/auth/login</code></td><td>Login Web UI (<code>{"key":"..."}</code>) — set cookie <code>HttpOnly</code></td></tr>
+        <tr><td><code>POST</code></td><td><code>/auth/logout</code></td><td>Hapus sesi login Web UI</td></tr>
+        <tr><td><code>GET</code></td><td><code>/accounts</code></td><td>Daftar akun terdaftar (master melihat semua, account token hanya miliknya)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/accounts</code></td><td>Buat akun baru (master only): <code>{"id":"cs_toko","label":"CS Toko"}</code></td></tr>
+        <tr><td><code>POST</code></td><td><code>/accounts/token</code></td><td>Buat / rotasi <code>account_token</code> (master only)</td></tr>
+        <tr><td><code>DELETE</code></td><td><code>/accounts?account_id=...</code></td><td>Hapus akun non-default (master only)</td></tr>
+        <tr><td><code>GET</code></td><td><code>/status</code></td><td>Status koneksi, <code>account_id</code>, <code>account_jid</code>, QR, pairing code, webhook, riwayat, filter grup</td></tr>
+        <tr><td><code>POST</code></td><td><code>/pair</code></td><td>Minta kode pairing 8 karakter: <code>{"phone":"08123456789"}</code></td></tr>
+        <tr><td><code>POST</code></td><td><code>/webhook</code></td><td>Set / nonaktifkan webhook eksternal</td></tr>
+        <tr><td><code>GET/DELETE</code></td><td><code>/webhook/internal</code></td><td>Baca / bersihkan buffer webhook internal (maks 50 pesan di RAM)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/webhook/internal/toggle</code></td><td>Switch ON/OFF webhook internal: <code>{"enabled":true}</code></td></tr>
+        <tr><td><code>GET/POST</code></td><td><code>/settings/groups</code></td><td>Filter grup yang didengar (<code>all</code> / <code>allowlist</code> / <code>none</code>)</td></tr>
+        <tr><td><code>GET</code></td><td><code>/groups</code></td><td>Daftar grup WA yang diikuti akun aktif</td></tr>
+        <tr><td><code>GET</code></td><td><code>/messages</code></td><td>Riwayat teks 7&times;24 jam (query: <code>chat</code>, <code>limit</code> maks 200)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim teks; opsional <code>reply_to</code> (otomatis reply jika ID ada di riwayat 7&times;24 jam, jika tidak ditemukan dikirim sebagai pesan biasa dengan <code>"replied":false</code>)</td></tr>
+        <tr><td><code>POST</code></td><td><code>/delete/everyone</code></td><td>Hapus untuk semua orang (revoke); cukup <code>message_id</code> bila di riwayat</td></tr>
+        <tr><td><code>POST</code></td><td><code>/delete/me</code></td><td>Hapus untuk saya (app state sync); cukup <code>message_id</code> bila di riwayat</td></tr>
+        <tr><td><code>POST</code></td><td><code>/logout</code></td><td>Logout sesi WhatsApp akun aktif</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>3. Contoh Request API</h2>
+    <p><strong>Kirim pesan memakai <code>account_token</code>:</strong></p>
+    <pre><code class="ex">curl -X POST {{HOST}}/send \
+  -H "Authorization: Bearer wa_acc_xxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{"to":"08123456789","text":"Halo dari akun CS"}'</code></pre>
+    <p><strong>Kirim pesan memakai master key + <code>X-Account-ID</code>:</strong></p>
+    <pre><code class="ex">curl -X POST {{HOST}}/send \
+  -H "Authorization: Bearer &lt;API_KEY&gt;" \
+  -H "X-Account-ID: default" \
+  -H "Content-Type: application/json" \
+  -d '{"reply_to":"3EB0...","text":"Siap, lanjut!"}'</code></pre>
+    <p><strong>Buat akun baru (master only):</strong></p>
+    <pre><code class="ex">curl -X POST {{HOST}}/accounts \
+  -H "Authorization: Bearer &lt;API_KEY&gt;" \
+  -H "Content-Type: application/json" \
+  -d '{"id":"cs_toko","label":"CS Toko"}'</code></pre>
+  </div>
+
+  <div class="card">
+    <h2>4. Environment Variables (Railway)</h2>
+    <table>
+      <thead>
+        <tr><th>Variabel</th><th>Wajib</th><th>Keterangan</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>API_KEY</code></td><td>Ya*</td><td>Kunci master default (kompatibel penuh dengan deploy lama).</td></tr>
+        <tr><td><code>MASTER_API_KEY</code></td><td>Tidak</td><td>Opsional, menimpa <code>API_KEY</code> sebagai master key bila diisi.</td></tr>
+        <tr><td><code>MAX_ACCOUNTS</code></td><td>Tidak</td><td>Batas jumlah akun maksimum (default <code>5</code>).</td></tr>
+        <tr><td><code>DB_PATH</code></td><td>Tidak</td><td>Lokasi <code>session.db</code> (default <code>/data/session.db</code>).</td></tr>
+        <tr><td><code>HISTORY_TTL_HOURS</code></td><td>Tidak</td><td>Lama simpan riwayat teks (default <code>168</code> = 7&times;24 jam; <code>0</code> = nonaktif).</td></tr>
+        <tr><td><code>WEBHOOK_URL</code></td><td>Tidak</td><td>Webhook eksternal awal akun <code>default</code>.</td></tr>
+        <tr><td><code>WEBHOOK_INTERNAL</code></td><td>Tidak</td><td><code>true</code>/<code>false</code> webhook internal awal akun <code>default</code>.</td></tr>
+        <tr><td><code>ALLOWED_GROUPS</code></td><td>Tidak</td><td>Filter grup awal akun <code>default</code> (<code>all</code> / <code>none</code> / daftar JID).</td></tr>
+        <tr><td><code>DEVICE_NAME</code></td><td>Tidak</td><td>Nama perangkat default (default <code>Chrome (Linux)</code>).</td></tr>
+        <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, <code>OPERA</code>, <code>IPAD</code>, <code>ANDROID_TABLET</code>.</td></tr>
+      </tbody>
+    </table>
+  </div>  <div class="card">
+    <h2>5. Webhook &amp; Pengambilan Data</h2>
+    <p>Setiap akun punya pengaturan webhook sendiri: satu buffer internal dan satu URL eksternal per akun. Pesan antar akun tidak tercampur. Yang dipakai bersama hanya antrean dan worker pengirim webhook eksternal.</p>
+    <ul><li>Webhook internal: maks. 50 pesan terbaru per akun, terbaru di urutan pertama</li><li>Webhook eksternal: dikirim via POST ke URL Anda</li><li>Riwayat (/messages): maks. 200 per permintaan</li><li>Internal: RAM, hilang saat restart/redeploy atau saat dimatikan</li><li>Eksternal: tidak disimpan gateway; 3x percobaan lalu dibuang</li><li>Riwayat: SQLite, default 168 jam</li></ul>
+    <p><strong>Ambil pesan webhook internal:</strong></p>
+    <pre><code class="ex">curl -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; {{HOST}}/webhook/internal
+
+# dengan master key, sebutkan akunnya
+curl -H &quot;Authorization: Bearer &lt;API_KEY&gt;&quot; -H &quot;X-Account-ID: cs_toko&quot; {{HOST}}/webhook/internal</code></pre>
+    <p><strong>Bentuk data:</strong></p>
+    <pre><code>{
+  &quot;account_id&quot;: &quot;cs_toko&quot;,
+  &quot;account_jid&quot;: &quot;628111@s.whatsapp.net&quot;,
+  &quot;id&quot;: &quot;3EB0XXXX&quot;,
+  &quot;from&quot;: &quot;628222@s.whatsapp.net&quot;,
+  &quot;chat&quot;: &quot;628222@s.whatsapp.net&quot;,
+  &quot;sender_name&quot;: &quot;Budi&quot;,
+  &quot;is_group&quot;: false,
+  &quot;text&quot;: &quot;Halo&quot;,
+  &quot;timestamp&quot;: &quot;2027-01-02T07:00:00Z&quot;
+}</code></pre>
+    <p><strong>Kontrol dan riwayat:</strong></p>
+    <pre><code class="ex"># aktifkan webhook internal
+curl -X POST {{HOST}}/webhook/internal/toggle -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; -H &quot;Content-Type: application/json&quot; -d &#x27;{&quot;enabled&quot;:true}&#x27;
+# kosongkan buffer
+curl -X DELETE -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; {{HOST}}/webhook/internal
+# set webhook eksternal (&quot;&quot; untuk mematikan)
+curl -X POST {{HOST}}/webhook -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; -H &quot;Content-Type: application/json&quot; -d &#x27;{&quot;url&quot;:&quot;https://server-anda/wa&quot;}&#x27;
+# riwayat tersimpan
+curl -H &quot;Authorization: Bearer &lt;account_token&gt;&quot; &quot;{{HOST}}/messages?chat=628123456789&amp;limit=100&quot;</code></pre>
+    <ul><li>Webhook hanya memuat pesan teks masuk. Grup mengikuti filter grup akun.</li><li>GET /webhook/internal tidak menghapus data. Gunakan id untuk menghindari proses ganda.</li><li>Polling harus lebih cepat daripada masuknya 50 pesan; jika tidak, pesan lama tertimpa.</li><li>Endpoint eksternal sebaiknya membalas 2xx segera (batas 10 detik) lalu memproses di belakang layar. Request tidak ditandatangani, jadi pakai URL HTTPS yang sulit ditebak.</li><li>Tanpa X-Account-ID, master key memakai akun default.</li></ul>
+  </div>
+
+    <script>
+    const origin = window.location.origin;
+    document.getElementById('host').textContent = origin;
+    document.querySelectorAll('.ex').forEach(el => {
+      el.textContent = el.textContent.replaceAll('{{HOST}}', origin);
+    });
+  </script>
+</body>
+</html>

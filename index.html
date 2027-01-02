@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+
+<html lang="id">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width,initial-scale=1" name="viewport"/>
+<title>WA Gateway Slim</title>
+<link href="/static/app.css" rel="stylesheet"/>
+</head>
+<body>
+<!-- In-page login (password/API_KEY only, NO username, NO browser popup) -->
+<div class="card" id="loginView">
+<h1>WA Gateway Slim</h1>
+<p class="muted">Masukkan <strong>API_KEY</strong> (atau <code>account_token</code>) untuk membuka dashboard. Tidak perlu username.</p>
+<form onsubmit="doLogin(event)">
+<label class="field" for="loginKey">API key atau token akun</label>
+<input autocomplete="current-password" id="loginKey" placeholder="API_KEY / MASTER_API_KEY / account_token" required="" type="password"/>
+<button type="submit">Masuk</button>
+</form>
+<div class="msg err" id="loginMsg" role="status"></div>
+<div><a class="muted" href="/doc">Dokumentasi (/doc)</a></div>
+</div>
+<!-- Dashboard View -->
+<div class="hidden" id="appView">
+
+
+
+
+
+
+<aside><div class="brand">WA Gateway</div><nav aria-label="Menu utama"><button data-view="home" type="button">Ringkasan</button><button data-view="msg" type="button">Pesan</button><button data-view="hook" type="button">Webhook</button><button data-view="grp" type="button">Grup</button><button data-view="acct" type="button">Akun</button></nav><a href="/doc">Dokumentasi API</a></aside>
+<main><header><div><h1 id="title">Ringkasan</h1><div class="muted" id="jid">Memuat status...</div><div class="muted" id="pollInfo"></div></div><div class="tools"><span class="badge" id="badge">...</span><select aria-label="Akun aktif" id="acctSelect" onchange="switchAccount(this.value)"></select><button class="small sec" onclick="refresh()">Refresh</button><button class="small sec" onclick="doUILogout()" title="Keluar dari dashboard">Keluar</button></div></header><div class="msg err" id="topErr" role="status"></div>
+<section data-page="home"><div class="stats"><div class="stat"><span>Akun terhubung</span><strong id="sConn">–</strong></div><div class="stat"><span>Webhook eksternal</span><strong id="sHook">–</strong></div><div class="stat"><span>Webhook internal</span><strong id="sInt">–</strong></div><div class="stat"><span>Filter grup</span><strong id="sGrp">–</strong></div></div><div class="card hidden" id="pairCard">
+<h2>Tautkan Perangkat (QR atau Nomor HP)</h2>
+<div class="muted" id="qrBox">Menunggu QR code...</div>
+<hr/>
+<label class="muted" for="phone">Atau login via nomor HP (contoh: 08123456789 atau 628123456789):</label>
+<input id="phone" placeholder="08123456789"/>
+<button class="sec" onclick="requestPair()">Minta Kode Pairing</button>
+<div class="muted">Kode pairing mengikuti masa aktif sesi QR (sekitar 160 detik).</div>
+<div class="code hidden" id="pairCode"></div>
+<div class="msg" id="pairMsg" role="status"></div>
+</div><div class="card"><h2>Semua akun</h2><div class="scroll"><table><thead><tr><th>Akun</th><th>Status</th><th>Webhook eksternal</th><th>Filter grup</th></tr></thead><tbody id="acctRows"></tbody></table></div></div></section>
+<section class="grid" data-page="msg"><div class="card">
+<h2>Kirim Pesan Teks (Personal / Grup)</h2>
+<label class="field" for="to">Tujuan</label>
+<input id="to" placeholder="08123456789 atau 1203630xxxx@g.us (opsional jika reply_to diisi)"/>
+<label class="field" for="text">Pesan</label>
+<textarea id="text" placeholder="Tulis pesan teks..."></textarea>
+<label class="field" for="replyTo">ID pesan yang dibalas (opsional)</label>
+<input id="replyTo" placeholder="ID pesan yang dibalas (reply_to, opsional — bila tidak ada di riwayat 7x24j dikirim sebagai pesan biasa)"/>
+<button onclick="sendMsg()">Kirim Pesan</button>
+<button class="sec" onclick="loadGroups()">Muat Daftar Grup</button>
+<div class="msg" id="sendMsgRes" role="status"></div>
+<div id="groupsList"></div>
+</div><div class="card">
+<h2>Hapus Pesan</h2>
+<label class="field" for="delMsgId">ID pesan</label>
+<input id="delMsgId" placeholder="ID pesan (message_id)"/>
+<label class="field" for="delTo">Chat tujuan (opsional)</label>
+<input id="delTo" placeholder="Chat tujuan (otomatis jika ada di riwayat 7x24j)"/>
+<label class="field" for="delSender">Pengirim asli (opsional)</label>
+<input id="delSender" placeholder="Pengirim asli (opsional, grup pesan orang lain)"/>
+<label class="muted">
+<input checked="" id="delFromMe" type="checkbox"/>
+        Pesan milik saya sendiri (khusus Hapus untuk Saya)
+      </label>
+<div class="btn-row">
+<button class="sec" onclick="deleteMsg('me')">Hapus untuk Saya</button>
+<button class="danger" onclick="deleteMsg('everyone')">Hapus untuk Semua</button>
+</div>
+<div class="msg" id="delMsgRes" role="status"></div>
+</div></section><section data-page="hook"><div class="card">
+<div class="row">
+<h2>Webhook Pesan Masuk (Teks Saja)</h2>
+<span class="badge" id="hookBadge">Nonaktif</span>
+</div>
+<label class="field" for="webhook">URL webhook eksternal</label>
+<input id="webhook" placeholder="Kosongkan untuk menonaktifkan webhook eksternal"/>
+<div class="btn-row">
+<button class="sec" onclick="saveWebhook(false)">Simpan &amp; Aktifkan</button>
+<button class="sec" onclick="saveWebhook(true)">Nonaktifkan</button>
+</div>
+<div class="msg" id="hookMsg" role="status"></div>
+<hr/>
+<div class="row">
+<div>
+<strong>Webhook Internal (Default)</strong>
+<div class="muted" id="internalInfo">Buffer RAM maks 50 pesan (0/50)</div>
+</div>
+<div class="row">
+<span class="badge" id="internalBadge">Nonaktif</span>
+<label class="switch" title="Aktifkan/nonaktifkan webhook internal">
+<input id="internalSwitch" onchange="toggleInternalWebhook(this.checked)" type="checkbox"/>
+<span class="slider"></span>
+</label>
+</div>
+</div>
+<div class="btn-row">
+<button class="sec small" onclick="loadInternalWebhook()">Lihat Pesan</button>
+<button class="sec small" onclick="clearInternalWebhook()">Bersihkan</button>
+</div>
+<div class="msg" id="internalMsg" role="status"></div>
+<div id="internalList"></div>
+</div></section><section data-page="grp"><div class="card">
+<div class="row">
+<h2>Pengaturan Grup yang Didengar</h2>
+<span class="badge" id="grpModeBadge">all</span>
+</div>
+<p class="muted">Saring grup yang diproses agar grup trafik tinggi tidak membebani DB maupun webhook.</p>
+<label class="field" for="grpMode">Grup yang diproses</label>
+<select id="grpMode">
+<option value="all">Semua Grup (all)</option>
+<option value="allowlist">Hanya Grup Terpilih (allowlist)</option>
+<option value="none">Tidak Ada Grup / Personal Saja (none)</option>
+</select>
+<label class="field" for="grpAllowlist">Daftar JID grup</label>
+<textarea id="grpAllowlist" placeholder="Satu JID grup per baris, contoh: 1203630xxxxxxxxx@g.us"></textarea>
+<div class="btn-row">
+<button onclick="saveGroupFilter()">Simpan Filter Grup</button>
+<button class="sec" onclick="pickGroups()">Pilih dari Daftar Grup</button>
+</div>
+<div class="msg" id="grpFilterMsg" role="status"></div>
+<div id="grpPicker"></div>
+</div></section>
+<section data-page="acct"><div class="card"><h2>Kelola akun aktif</h2><div class="actions"><button class="small sec hidden" id="toggleAddAcctBtn" onclick="toggleAddAccount()">+ Akun</button><button class="small danger hidden" id="logoutBtn" onclick="doLogout()">Putuskan WhatsApp</button></div><p class="muted">Menambah akun dan membuat token memerlukan master key.</p><div class="hidden" id="addAcctBox">
+<label class="field" for="newAcctId">ID akun</label>
+<input id="newAcctId" placeholder="ID akun (huruf/angka/_/-, mis. cs_toko)"/>
+<label class="field" for="newAcctLabel">Nama akun</label>
+<input id="newAcctLabel" placeholder="Label (mis. CS Toko)"/>
+<div class="btn-row">
+<button onclick="createAccount()">Buat Akun Baru</button>
+<button class="sec" onclick="rotateToken()">Buat/Reset Token Akun Aktif</button>
+</div>
+<div class="msg" id="acctMsg" role="status"></div>
+</div></div></section></main></div>
+<script src="/static/app.js"></script></body>
+</html>

@@ -1,6 +1,7 @@
 FROM golang:1.27-alpine AS builder
 WORKDIR /app
-COPY go.mod main.go ./
+COPY go.mod *.go ./
+COPY web ./web
 RUN go get go.mau.fi/whatsmeow@64f7de6 \
     modernc.org/sqlite@latest \
     github.com/skip2/go-qrcode@latest \
