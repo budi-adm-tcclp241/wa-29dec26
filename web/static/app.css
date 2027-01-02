@@ -28,3 +28,8 @@ body.doc{max-width:900px;margin:0 auto;padding:24px 16px}.top{display:flex;justi
 .hidden{display:none!important}
 @media (max-width:760px){#appView{display:block}aside{padding:12px;gap:8px}nav{flex-direction:row;overflow-x:auto}aside a{margin:0}main{padding:16px}.grid{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+.acct{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px;margin:0 0 12px}h3{margin:0;font-size:16px}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0 0}dt{font-size:12px;color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+.fields,.modes{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}.toolbar input{flex:1 1 220px;width:auto;margin:0}
+.mode,.grp{display:flex;gap:10px;padding:12px;border:1px solid var(--line);border-radius:8px;cursor:pointer}.mode:has(:checked),.grp:has(:checked){border-color:var(--accent);background:var(--soft)}.mode input,.grp input{margin:3px 0 0;align-self:start}small{display:block;color:var(--muted);overflow-wrap:anywhere}
+#grpPicker{display:grid;gap:6px;margin:10px 0}.savebar{position:sticky;bottom:0;display:flex;justify-content:space-between;align-items:center;gap:12px;background:var(--card);padding:12px 0;border-top:1px solid var(--line);margin-top:12px}details{margin-top:8px}

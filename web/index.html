@@ -102,37 +102,19 @@
 </div>
 <div class="msg" id="internalMsg" role="status"></div>
 <div id="internalList"></div>
-</div></section><section data-page="grp"><div class="card">
-<div class="row">
-<h2>Pengaturan Grup yang Didengar</h2>
-<span class="badge" id="grpModeBadge">all</span>
-</div>
-<p class="muted">Saring grup yang diproses agar grup trafik tinggi tidak membebani DB maupun webhook.</p>
-<label class="field" for="grpMode">Grup yang diproses</label>
-<select id="grpMode">
-<option value="all">Semua Grup (all)</option>
-<option value="allowlist">Hanya Grup Terpilih (allowlist)</option>
-<option value="none">Tidak Ada Grup / Personal Saja (none)</option>
-</select>
-<label class="field" for="grpAllowlist">Daftar JID grup</label>
-<textarea id="grpAllowlist" placeholder="Satu JID grup per baris, contoh: 1203630xxxxxxxxx@g.us"></textarea>
-<div class="btn-row">
-<button onclick="saveGroupFilter()">Simpan Filter Grup</button>
-<button class="sec" onclick="pickGroups()">Pilih dari Daftar Grup</button>
-</div>
-<div class="msg" id="grpFilterMsg" role="status"></div>
-<div id="grpPicker"></div>
-</div></section>
-<section data-page="acct"><div class="card"><h2>Kelola akun aktif</h2><div class="actions"><button class="small sec hidden" id="toggleAddAcctBtn" onclick="toggleAddAccount()">+ Akun</button><button class="small danger hidden" id="logoutBtn" onclick="doLogout()">Putuskan WhatsApp</button></div><p class="muted">Menambah akun dan membuat token memerlukan master key.</p><div class="hidden" id="addAcctBox">
-<label class="field" for="newAcctId">ID akun</label>
-<input id="newAcctId" placeholder="ID akun (huruf/angka/_/-, mis. cs_toko)"/>
-<label class="field" for="newAcctLabel">Nama akun</label>
-<input id="newAcctLabel" placeholder="Label (mis. CS Toko)"/>
-<div class="btn-row">
-<button onclick="createAccount()">Buat Akun Baru</button>
-<button class="sec" onclick="rotateToken()">Buat/Reset Token Akun Aktif</button>
-</div>
-<div class="msg" id="acctMsg" role="status"></div>
-</div></div></section></main></div>
-<script src="/static/app.js"></script></body>
+</div></section><section data-page="grp"><div class="card"><div class="row"><h2>Grup yang didengar</h2><span class="badge" id="grpModeBadge">all</span></div>
+<p class="muted">Menentukan pesan grup mana yang masuk ke riwayat dan webhook. Pesan personal selalu diproses.</p><div class="modes"><label class="mode"><input type="radio" name="grpMode" value="all" onchange="updateGroupBar()" checked><span><strong>Semua grup</strong><small>Setiap grup yang diikuti nomor ini.</small></span></label><label class="mode"><input type="radio" name="grpMode" value="allowlist" onchange="updateGroupBar()"><span><strong>Grup pilihan</strong><small>Hanya grup yang Anda centang.</small></span></label><label class="mode"><input type="radio" name="grpMode" value="none" onchange="updateGroupBar()"><span><strong>Tidak ada grup</strong><small>Hanya pesan personal.</small></span></label></div>
+<div id="grpPanel" class="hidden"><div class="toolbar"><input id="grpSearch" type="search" placeholder="Cari nama grup" aria-label="Cari grup" oninput="renderGroups()"><button class="sec" onclick="selectVisible(true)">Pilih semua</button><button class="sec" onclick="selectVisible(false)">Kosongkan</button><button class="sec" onclick="loadGroupNames()">Muat ulang</button></div>
+<div class="msg" id="grpLoadMsg" role="status"></div><div id="grpPicker"></div>
+<details><summary>Tambah ID grup secara manual</summary><div class="toolbar"><input id="grpManual" placeholder="120363012345678901@g.us" aria-label="ID grup"><button class="sec" onclick="addGroupManual()">Tambahkan</button></div></details></div>
+<div class="savebar"><span class="muted" id="grpCount"></span><button id="grpSave" onclick="saveGroupFilter()" disabled>Simpan filter</button></div><div class="msg" id="grpFilterMsg" role="status"></div></div></section>
+<section data-page="acct"><p class="muted" id="quota"></p><div class="msg" id="acctMsg" role="status"></div>
+<div class="card hidden" id="tokenBox"><h2 id="tokenTitle"></h2><p class="muted">Hanya ditampilkan sekali. Salin dan simpan di tempat aman.</p><div class="toolbar"><input id="tokenValue" readonly aria-label="Token akun"><button onclick="copyToken()">Salin</button><button class="sec" onclick="closeToken()">Sudah disimpan</button></div></div>
+<div id="acctList"></div>
+<form class="card hidden" id="createCard" onsubmit="createAccount(event)"><h2>Tambah akun</h2><div class="fields">
+<label class="field">ID akun<input id="newAcctId" required pattern="[a-zA-Z0-9_\-]{2,32}" placeholder="cs_toko" title="2-32 karakter: huruf, angka, _ atau -"></label>
+<label class="field">Nama akun<input id="newAcctLabel" placeholder="CS Toko"></label>
+<label class="field">Nama perangkat<input id="newDevName" placeholder="Bawaan server"></label>
+<label class="field">Ikon perangkat<select id="newDevPlat"><option value="">Bawaan server</option><option value="CHROME">CHROME</option><option value="DESKTOP">DESKTOP</option><option value="FIREFOX">FIREFOX</option><option value="SAFARI">SAFARI</option><option value="EDGE">EDGE</option><option value="OPERA">OPERA</option><option value="IPAD">IPAD</option><option value="ANDROID_TABLET">ANDROID_TABLET</option></select></label></div><div class="btn-row"><button>Buat akun</button></div></form></section></main></div>
+<script src="/static/accounts.js"></script><script src="/static/groups.js"></script><script src="/static/app.js"></script></body>
 </html>

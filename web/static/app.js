@@ -44,6 +44,7 @@
     }
 
     function showLogin() {
+      closeToken();
       if (pollTimer) clearTimeout(pollTimer);
       document.getElementById('loginView').classList.remove('hidden');
       document.getElementById('appView').classList.add('hidden');
@@ -52,11 +53,6 @@
     async function showApp() {
       document.getElementById('loginView').classList.add('hidden');
       document.getElementById('appView').classList.remove('hidden');
-      if (isMaster) {
-        document.getElementById('toggleAddAcctBtn').classList.remove('hidden');
-      } else {
-        document.getElementById('toggleAddAcctBtn').classList.add('hidden');
-      }
       await loadAccounts();
       refresh();
     }
@@ -114,56 +110,10 @@
       hookLoaded = false;
       grpLoaded = false;
       document.getElementById('internalList').innerHTML = '';
-      document.getElementById('grpPicker').innerHTML = '';
+      resetGroups();
+      closeToken();
+      document.getElementById('groupsList').innerHTML = '';
       refresh();
-    }
-
-    function toggleAddAccount() {
-      document.getElementById('addAcctBox').classList.toggle('hidden');
-    }
-
-    async function createAccount() {
-      const id = document.getElementById('newAcctId').value.trim();
-      const label = document.getElementById('newAcctLabel').value.trim();
-      const msg = document.getElementById('acctMsg');
-      msg.className = 'msg';
-      msg.textContent = 'Membuat akun...';
-      const res = await safeFetch('/accounts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, label })
-      });
-      const d = await res.json();
-      if (!res.ok) {
-        msg.className = 'msg err';
-        msg.textContent = d.error || 'Gagal membuat akun';
-        return;
-      }
-      msg.className = 'msg oktxt';
-      msg.textContent = 'Akun dibuat! Token (simpan sekarang): ' + d.account_token;
-      document.getElementById('newAcctId').value = '';
-      document.getElementById('newAcctLabel').value = '';
-      currentAcct = d.account_id;
-      await loadAccounts();
-      switchAccount(currentAcct);
-    }
-
-    async function rotateToken() {
-      if (!confirm('Buat token baru untuk akun "' + currentAcct + '"? Token lama langsung tidak berlaku.')) return;
-      const msg = document.getElementById('acctMsg');
-      const res = await safeFetch('/accounts/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ account_id: currentAcct })
-      });
-      const d = await res.json();
-      if (!res.ok) {
-        msg.className = 'msg err';
-        msg.textContent = d.error || 'Gagal membuat token';
-        return;
-      }
-      msg.className = 'msg oktxt';
-      msg.textContent = 'Token baru (' + d.account_id + '): ' + d.account_token;
     }
 
     function scheduleNext(isConnected) {
@@ -200,7 +150,6 @@
         if (!res.ok) { document.getElementById('topErr').textContent = d.error || 'Gagal memuat status'; scheduleNext(false); return; }
         const badge = document.getElementById('badge');
         const pairCard = document.getElementById('pairCard');
-        const logoutBtn = document.getElementById('logoutBtn');
         const jid = document.getElementById('jid');
         document.getElementById('topErr').textContent = d.last_error || '';
         updateHookBadge(!!d.webhook_active);
@@ -226,25 +175,21 @@
           badge.className = 'badge ok';
           jid.textContent = (d.account_id ? '[' + d.account_id + '] ' : '') + (d.jid || 'Terhubung');
           pairCard.classList.add('hidden');
-          logoutBtn.classList.remove('hidden');
         } else if (d.status === 'disconnected') {
           badge.textContent = 'Terputus';
           badge.className = 'badge err';
           jid.textContent = '[' + d.account_id + '] Sesi terputus';
           pairCard.classList.add('hidden');
-          logoutBtn.classList.remove('hidden');
         } else if (d.status === 'reconnecting') {
           badge.textContent = 'Menyambung ulang...';
           badge.className = 'badge warn';
           jid.textContent = '[' + d.account_id + '] ' + (d.jid || '');
           pairCard.classList.add('hidden');
-          logoutBtn.classList.remove('hidden');
         } else {
           badge.textContent = 'Belum terhubung';
           badge.className = 'badge warn';
           jid.textContent = '[' + d.account_id + '] Scan QR atau masukkan nomor HP';
           pairCard.classList.remove('hidden');
-          logoutBtn.classList.add('hidden');
           const qrBox = document.getElementById('qrBox');
           qrBox.innerHTML = d.qr_base64 ? '<img src="' + d.qr_base64 + '" alt="QR WhatsApp" />' : 'Menunggu QR code...';
           const pc = document.getElementById('pairCode');
@@ -345,58 +290,6 @@
       }
     }
 
-    async function loadGroupFilter() {
-      const res = await apiFetch('/settings/groups');
-      if (!res.ok) return;
-      const d = await res.json();
-      document.getElementById('grpMode').value = d.mode || 'all';
-      document.getElementById('grpAllowlist').value = (d.groups || []).join('\n');
-    }
-
-    async function saveGroupFilter() {
-      const mode = document.getElementById('grpMode').value;
-      const groups = document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean);
-      const msg = document.getElementById('grpFilterMsg');
-      const res = await apiFetch('/settings/groups', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode, groups }) });
-      const d = await res.json();
-      if (!res.ok) { msg.className = 'msg err'; msg.textContent = d.error || 'Gagal menyimpan filter.'; return; }
-      document.getElementById('grpAllowlist').value = (d.groups || []).join('\n');
-      const mb = document.getElementById('grpModeBadge');
-      mb.textContent = d.mode === 'allowlist' ? 'allowlist (' + (d.groups || []).length + ')' : d.mode;
-      mb.className = d.mode === 'all' ? 'badge' : 'badge ok';
-      msg.className = 'msg oktxt';
-      msg.textContent = 'Filter grup disimpan: mode ' + d.mode + ' (' + (d.groups || []).length + ' grup).';
-    }
-
-    async function pickGroups() {
-      const box = document.getElementById('grpPicker');
-      box.innerHTML = '<div class="muted">Memuat daftar grup...</div>';
-      const res = await apiFetch('/groups');
-      const d = await res.json();
-      if (!res.ok) { box.innerHTML = '<div role="status" class="msg err">' + (d.error || 'Gagal memuat grup') + '</div>'; return; }
-      const selected = new Set(document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean));
-      box.innerHTML = '';
-      (d.groups || []).forEach(g => {
-        const row = document.createElement('label');
-        row.className = 'group-item';
-        row.style.display = 'flex';
-        row.style.alignItems = 'center';
-        row.style.gap = '8px';
-        const cb = document.createElement('input');
-        cb.type = 'checkbox'; cb.style.width = 'auto'; cb.style.margin = '0';
-        cb.checked = selected.has(g.jid);
-        cb.onchange = () => {
-          const cur = new Set(document.getElementById('grpAllowlist').value.split('\n').map(s => s.trim()).filter(Boolean));
-          if (cb.checked) cur.add(g.jid); else cur.delete(g.jid);
-          document.getElementById('grpAllowlist').value = Array.from(cur).join('\n');
-        };
-        const txt = document.createElement('span');
-        txt.textContent = g.name + ' (' + g.jid + ')';
-        row.appendChild(cb); row.appendChild(txt);
-        box.appendChild(row);
-      });
-    }
-
     async function sendMsg() {
       const to = document.getElementById('to').value.trim();
       const text = document.getElementById('text').value;
@@ -448,30 +341,6 @@
       });
     }
 
-    async function doLogout() {
-      const target = currentAcct;
-      if (!confirm('Logout sesi WhatsApp untuk akun "' + target + '"?')) return;
-      document.getElementById('topErr').textContent = '';
-      document.getElementById('qrBox').textContent = 'Menyiapkan QR code baru untuk ' + target + '...';
-      const res = await apiFetch('/logout', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ account_id: target })
-      });
-      const d = await res.json();
-      if (!res.ok) {
-        document.getElementById('topErr').textContent = d.error || 'Gagal logout';
-        return;
-      }
-      await loadAccounts();
-      await refresh();
-      if (!d.qr_ready) {
-        setTimeout(() => { if (currentAcct === target) refresh(); }, 1000);
-        setTimeout(() => { if (currentAcct === target) refresh(); }, 2500);
-      }
-    }
-
-  
     // ---------- Navigasi & ringkasan ----------
     function showView(name) {
       const btn = document.querySelector('nav [data-view="' + name + '"]') || document.querySelector('nav [data-view="home"]');
@@ -487,6 +356,7 @@
       const res = await safeFetch('/accounts');
       if (!res.ok) return;
       const d = await res.json();
+      renderAccounts(d);
       const list = d.accounts || [];
       document.getElementById('sConn').textContent = list.filter(a => a.connected).length + ' / ' + list.length;
       const rows = document.getElementById('acctRows');
