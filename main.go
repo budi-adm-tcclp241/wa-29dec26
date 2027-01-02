@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,7 +41,9 @@ const (
 	webhookWorkers     = 2
 	internalWebhookCap = 50
 	watchdogEvery   = 30 * time.Second
-	watchdogAfter   = 2 * time.Minute
+	watchdogAfter          = 2 * time.Minute
+	defaultHistoryTTLHours = 168 // 7x24 jam
+	historyPruneEvery      = 1 * time.Hour
 )
 
 var nonDigits = regexp.MustCompile(`\D`)
@@ -66,12 +70,25 @@ type Gateway struct {
 	internalWebhookEnabled bool
 	internalWebhookFile    string
 	internalWebhookBuf     []WebhookPayload
+	msgDB                  *sql.DB
+	historyTTL             time.Duration
 	httpClient             *http.Client
 	webhookCh              chan webhookJob
 	webhookStarted         bool
 	restartingQR        bool
 	permanentDisconnect bool
 	downSince           time.Time
+}
+
+type StoredMessage struct {
+	ID         string `json:"id"`
+	Chat       string `json:"chat"`
+	Sender     string `json:"sender"`
+	SenderName string `json:"sender_name"`
+	FromMe     bool   `json:"from_me"`
+	IsGroup    bool   `json:"is_group"`
+	Text       string `json:"text"`
+	Timestamp  int64  `json:"timestamp"`
 }
 
 type WebhookPayload struct {
@@ -135,6 +152,30 @@ func main() {
 		log.Fatalf("gagal membuka sqlite sesi: %v", err)
 	}
 
+	historyTTLHours := defaultHistoryTTLHours
+	if rawTTL := strings.TrimSpace(os.Getenv("HISTORY_TTL_HOURS")); rawTTL != "" {
+		if n, err := strconv.Atoi(rawTTL); err == nil && n >= 0 {
+			historyTTLHours = n
+		} else {
+			log.Printf("HISTORY_TTL_HOURS=%q tidak valid, memakai default %d jam", rawTTL, defaultHistoryTTLHours)
+		}
+	}
+	var msgDB *sql.DB
+	historyTTL := time.Duration(historyTTLHours) * time.Hour
+	if historyTTL > 0 {
+		msgDBPath := filepath.Join(filepath.Dir(dbPath), "messages.db")
+		var err error
+		msgDB, err = openHistoryDB(msgDBPath)
+		if err != nil {
+			log.Printf("PERINGATAN: gagal membuka messages.db (%v); riwayat 7x24 jam dinonaktifkan", err)
+		} else {
+			defer msgDB.Close()
+			log.Printf("Riwayat teks aktif: %d jam (%s)", historyTTLHours, msgDBPath)
+		}
+	} else {
+		log.Println("Riwayat teks nonaktif (HISTORY_TTL_HOURS=0)")
+	}
+
 	webhookFile := filepath.Join(filepath.Dir(dbPath), "webhook.txt")
 	webhookURL := strings.TrimSpace(os.Getenv("WEBHOOK_URL"))
 	if webhookURL == "" {
@@ -165,6 +206,8 @@ func main() {
 		webhookFile:            webhookFile,
 		internalWebhookEnabled: internalWebhookEnabled,
 		internalWebhookFile:    internalWebhookFile,
+		msgDB:                  msgDB,
+		historyTTL:             historyTTL,
 		httpClient:  &http.Client{Timeout: 10 * time.Second},
 	}
 
@@ -186,6 +229,10 @@ func main() {
 	}
 
 	go gw.watchdogLoop(ctx)
+	if msgDB != nil && historyTTL > 0 {
+		gw.pruneMessages()
+		go gw.historyPruneLoop(ctx)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", gw.handleUI)
@@ -196,6 +243,7 @@ func main() {
 	mux.HandleFunc("/webhook/internal", gw.handleInternalWebhook)
 	mux.HandleFunc("/webhook/internal/toggle", gw.handleInternalWebhookToggle)
 	mux.HandleFunc("/groups", gw.handleGroups)
+	mux.HandleFunc("/messages", gw.handleMessages)
 	mux.HandleFunc("/send", gw.handleSend)
 	mux.HandleFunc("/delete/everyone", gw.handleDeleteEveryone)
 	mux.HandleFunc("/delete/me", gw.handleDeleteMe)
@@ -244,6 +292,97 @@ func (g *Gateway) ensureWebhookWorkers() {
 
 	for i := 0; i < webhookWorkers; i++ {
 		go g.webhookWorker(ctx)
+	}
+}
+
+func openHistoryDB(path string) (*sql.DB, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", path)
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	schema := `
+CREATE TABLE IF NOT EXISTS messages (
+	id TEXT PRIMARY KEY,
+	chat TEXT NOT NULL,
+	sender TEXT NOT NULL,
+	sender_name TEXT NOT NULL DEFAULT '',
+	from_me INTEGER NOT NULL DEFAULT 0,
+	is_group INTEGER NOT NULL DEFAULT 0,
+	text TEXT NOT NULL,
+	ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_ts ON messages(chat, ts);
+`
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func (g *Gateway) saveMessage(m StoredMessage) {
+	if g.msgDB == nil || m.ID == "" || m.Text == "" {
+		return
+	}
+	fromMeInt := 0
+	if m.FromMe {
+		fromMeInt = 1
+	}
+	isGroupInt := 0
+	if m.IsGroup {
+		isGroupInt = 1
+	}
+	_, err := g.msgDB.Exec(
+		`INSERT OR REPLACE INTO messages (id, chat, sender, sender_name, from_me, is_group, text, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.Chat, m.Sender, m.SenderName, fromMeInt, isGroupInt, m.Text, m.Timestamp,
+	)
+	if err != nil {
+		log.Printf("gagal menyimpan riwayat pesan %s: %v", m.ID, err)
+	}
+}
+
+func (g *Gateway) getMessage(id string) (StoredMessage, bool) {
+	var m StoredMessage
+	if g.msgDB == nil || id == "" {
+		return m, false
+	}
+	var fromMeInt, isGroupInt int
+	err := g.msgDB.QueryRow(
+		`SELECT id, chat, sender, sender_name, from_me, is_group, text, ts FROM messages WHERE id = ?`,
+		id,
+	).Scan(&m.ID, &m.Chat, &m.Sender, &m.SenderName, &fromMeInt, &isGroupInt, &m.Text, &m.Timestamp)
+	if err != nil {
+		return m, false
+	}
+	m.FromMe = fromMeInt != 0
+	m.IsGroup = isGroupInt != 0
+	return m, true
+}
+
+func (g *Gateway) pruneMessages() {
+	if g.msgDB == nil || g.historyTTL <= 0 {
+		return
+	}
+	cutoff := time.Now().Add(-g.historyTTL).Unix()
+	_, err := g.msgDB.Exec(`DELETE FROM messages WHERE ts < ?`, cutoff)
+	if err != nil {
+		log.Printf("gagal membersihkan riwayat lama: %v", err)
+	}
+}
+
+func (g *Gateway) historyPruneLoop(ctx context.Context) {
+	ticker := time.NewTicker(historyPruneEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			g.pruneMessages()
+		}
 	}
 }
 
@@ -559,7 +698,8 @@ func (g *Gateway) handleEvent(raw interface{}) {
 		cli := g.client
 		ch := g.webhookCh
 		g.mu.RUnlock()
-		if !internalOn && (hook == "" || ch == nil) {
+		hasDB := g.msgDB != nil
+		if !hasDB && !internalOn && (hook == "" || ch == nil) {
 			return
 		}
 		text := extractText(evt.Message)
@@ -575,6 +715,23 @@ func (g *Gateway) handleEvent(raw interface{}) {
 				chatAlt = evt.Info.SenderAlt
 			}
 			chatJID = resolvePN(context.Background(), cli, evt.Info.Chat, chatAlt)
+		}
+
+		if hasDB {
+			g.saveMessage(StoredMessage{
+				ID:         evt.Info.ID,
+				Chat:       chatJID.ToNonAD().String(),
+				Sender:     fromJID.ToNonAD().String(),
+				SenderName: evt.Info.PushName,
+				FromMe:     evt.Info.IsFromMe,
+				IsGroup:    evt.Info.IsGroup,
+				Text:       text,
+				Timestamp:  evt.Info.Timestamp.Unix(),
+			})
+		}
+
+		if !internalOn && (hook == "" || ch == nil) {
+			return
 		}
 
 		payload := WebhookPayload{
@@ -761,6 +918,8 @@ func (g *Gateway) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"webhook_internal_enabled": internalOn,
 		"webhook_internal_count":   internalCount,
 		"webhook_internal_limit":   internalWebhookCap,
+		"history_enabled":          g.msgDB != nil,
+		"history_ttl_hours":        int(g.historyTTL / time.Hour),
 	})
 }
 
@@ -967,7 +1126,24 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pesan teks tidak boleh kosong"})
 		return
 	}
-	jid, err := parseTargetJID(req.To)
+	replyID := strings.TrimSpace(req.ReplyTo)
+	replySender := strings.TrimSpace(req.ReplySender)
+	replyText := req.ReplyText
+	toRaw := strings.TrimSpace(req.To)
+	if replyID != "" {
+		if saved, ok := g.getMessage(replyID); ok {
+			if toRaw == "" {
+				toRaw = saved.Chat
+			}
+			if replySender == "" {
+				replySender = saved.Sender
+			}
+			if replyText == "" {
+				replyText = saved.Text
+			}
+		}
+	}
+	jid, err := parseTargetJID(toRaw)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -982,13 +1158,12 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var msg *waE2E.Message
-	replyID := strings.TrimSpace(req.ReplyTo)
 	if replyID != "" {
 		ctxInfo := &waE2E.ContextInfo{
 			StanzaID: proto.String(replyID),
 		}
-		if rawSender := strings.TrimSpace(req.ReplySender); rawSender != "" {
-			senderJID, err := parseTargetJID(rawSender)
+		if replySender != "" {
+			senderJID, err := parseTargetJID(replySender)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reply_sender tidak valid: " + err.Error()})
 				return
@@ -997,9 +1172,9 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 		} else if jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer {
 			ctxInfo.Participant = proto.String(jid.ToNonAD().String())
 		}
-		if req.ReplyText != "" {
+		if replyText != "" {
 			ctxInfo.QuotedMessage = &waE2E.Message{
-				Conversation: proto.String(req.ReplyText),
+				Conversation: proto.String(replyText),
 			}
 		}
 		msg = &waE2E.Message{
@@ -1019,6 +1194,16 @@ func (g *Gateway) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	selfJID := cli.Store.ID.ToNonAD().String()
+	g.saveMessage(StoredMessage{
+		ID:        resp.ID,
+		Chat:      jid.ToNonAD().String(),
+		Sender:    selfJID,
+		FromMe:    true,
+		IsGroup:   jid.Server == types.GroupServer,
+		Text:      req.Text,
+		Timestamp: resp.Timestamp.Unix(),
+	})
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"ok":        true,
 		"id":        resp.ID,
@@ -1047,13 +1232,23 @@ func (g *Gateway) handleDeleteEveryone(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message_id tidak boleh kosong"})
 		return
 	}
-	chatJID, err := parseTargetJID(req.To)
+	toRaw := strings.TrimSpace(req.To)
+	rawSender := strings.TrimSpace(req.Sender)
+	if saved, ok := g.getMessage(msgID); ok {
+		if toRaw == "" {
+			toRaw = saved.Chat
+		}
+		if rawSender == "" && !saved.FromMe && saved.IsGroup {
+			rawSender = saved.Sender
+		}
+	}
+	chatJID, err := parseTargetJID(toRaw)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	senderJID := types.EmptyJID
-	if rawSender := strings.TrimSpace(req.Sender); rawSender != "" {
+	if rawSender != "" {
 		senderJID, err = parseTargetJID(rawSender)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sender tidak valid: " + err.Error()})
@@ -1093,7 +1288,7 @@ func (g *Gateway) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		To        string `json:"to"`
 		MessageID string `json:"message_id"`
-		FromMe    bool   `json:"from_me"`
+		FromMe    *bool  `json:"from_me"`
 		Sender    string `json:"sender"`
 		Timestamp int64  `json:"timestamp"`
 	}
@@ -1106,26 +1301,44 @@ func (g *Gateway) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "message_id tidak boleh kosong"})
 		return
 	}
-	chatJID, err := parseTargetJID(req.To)
+	toRaw := strings.TrimSpace(req.To)
+	rawSender := strings.TrimSpace(req.Sender)
+	ts := req.Timestamp
+	fromMe := false
+	if req.FromMe != nil {
+		fromMe = *req.FromMe
+	}
+	if saved, ok := g.getMessage(msgID); ok {
+		if toRaw == "" {
+			toRaw = saved.Chat
+		}
+		if req.FromMe == nil {
+			fromMe = saved.FromMe
+		}
+		if rawSender == "" && !fromMe && saved.IsGroup {
+			rawSender = saved.Sender
+		}
+		if ts <= 0 {
+			ts = saved.Timestamp
+		}
+	}
+	chatJID, err := parseTargetJID(toRaw)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	fromMeStr := "0"
 	participant := "0"
-	if req.FromMe {
+	if fromMe {
 		fromMeStr = "1"
-	} else if chatJID.Server == types.GroupServer {
-		if rawSender := strings.TrimSpace(req.Sender); rawSender != "" {
-			senderJID, err := parseTargetJID(rawSender)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sender tidak valid: " + err.Error()})
-				return
-			}
-			participant = senderJID.ToNonAD().String()
+	} else if chatJID.Server == types.GroupServer && rawSender != "" {
+		senderJID, err := parseTargetJID(rawSender)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "sender tidak valid: " + err.Error()})
+			return
 		}
+		participant = senderJID.ToNonAD().String()
 	}
-	ts := req.Timestamp
 	if ts <= 0 {
 		ts = time.Now().Unix()
 	}
@@ -1161,7 +1374,73 @@ func (g *Gateway) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 		"mode":              "me",
 		"target_message_id": msgID,
 		"to":                chatJID.String(),
-		"from_me":           req.FromMe,
+		"from_me":           fromMe,
+	})
+}
+
+func (g *Gateway) handleMessages(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "gunakan GET"})
+		return
+	}
+	if g.msgDB == nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"enabled":   false,
+			"ttl_hours": 0,
+			"count":     0,
+			"items":     []StoredMessage{},
+		})
+		return
+	}
+	limit := 50
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if n, err := strconv.Atoi(rawLimit); err == nil && n > 0 {
+			if n > 200 {
+				n = 200
+			}
+			limit = n
+		}
+	}
+	chatFilter := strings.TrimSpace(r.URL.Query().Get("chat"))
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if chatFilter != "" {
+		if jid, jerr := parseTargetJID(chatFilter); jerr == nil {
+			chatFilter = jid.ToNonAD().String()
+		}
+		rows, err = g.msgDB.Query(
+			`SELECT id, chat, sender, sender_name, from_me, is_group, text, ts FROM messages WHERE chat = ? ORDER BY ts DESC LIMIT ?`,
+			chatFilter, limit,
+		)
+	} else {
+		rows, err = g.msgDB.Query(
+			`SELECT id, chat, sender, sender_name, from_me, is_group, text, ts FROM messages ORDER BY ts DESC LIMIT ?`,
+			limit,
+		)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	items := make([]StoredMessage, 0, limit)
+	for rows.Next() {
+		var m StoredMessage
+		var fromMeInt, isGroupInt int
+		if scanErr := rows.Scan(&m.ID, &m.Chat, &m.Sender, &m.SenderName, &fromMeInt, &isGroupInt, &m.Text, &m.Timestamp); scanErr != nil {
+			continue
+		}
+		m.FromMe = fromMeInt != 0
+		m.IsGroup = isGroupInt != 0
+		items = append(items, m)
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"enabled":   true,
+		"ttl_hours": int(g.historyTTL / time.Hour),
+		"count":     len(items),
+		"items":     items,
 	})
 }
 
@@ -1759,6 +2038,7 @@ const docHTML = `<!doctype html>
         <tr><td><code>DELETE</code></td><td><code>/webhook/internal</code></td><td>Kosongkan buffer webhook internal</td></tr>
         <tr><td><code>POST</code></td><td><code>/webhook/internal/toggle</code></td><td>Switch ON/OFF webhook internal: <code>{"enabled":true}</code> atau <code>{"enabled":false}</code></td></tr>
         <tr><td><code>GET</code></td><td><code>/groups</code></td><td>Daftar grup WA yang diikuti (<code>name</code> dan <code>jid</code>)</td></tr>
+        <tr><td><code>GET</code></td><td><code>/messages</code></td><td>Riwayat pesan teks 7&times;24 jam dari <code>messages.db</code> (query opsional: <code>chat</code>, <code>limit</code> maks 200)</td></tr>
         <tr><td><code>POST</code></td><td><code>/send</code></td><td>Kirim pesan teks (opsional <code>reply_to</code>, <code>reply_sender</code>, <code>reply_text</code> untuk reply)</td></tr>
         <tr><td><code>POST</code></td><td><code>/delete/everyone</code></td><td>Hapus pesan untuk semua orang (revoke)</td></tr>
         <tr><td><code>POST</code></td><td><code>/delete/me</code></td><td>Hapus pesan untuk saya sendiri (app state sync)</td></tr>
@@ -1787,10 +2067,12 @@ const docHTML = `<!doctype html>
     <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/webhook/internal/toggle \
   -H "Content-Type: application/json" \
   -d '{"enabled":true}'</code></pre>
-    <p><strong>Reply pesan teks:</strong></p>
+    <p><strong>Reply pesan teks (cukup <code>reply_to</code> — <code>to</code>, <code>reply_sender</code>, dan <code>reply_text</code> otomatis diisi dari riwayat 7&times;24 jam):</strong></p>
     <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/send \
   -H "Content-Type: application/json" \
-  -d '{"to":"08123456789","text":"Siap, lanjut!","reply_to":"3EB0...","reply_text":"Halo"}'</code></pre>
+  -d '{"reply_to":"3EB0...","text":"Siap, lanjut!"}'</code></pre>
+    <p><strong>Lihat riwayat teks 7&times;24 jam:</strong></p>
+    <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" "{{HOST}}/messages?limit=20"</code></pre>
     <p><strong>Hapus untuk semua orang (revoke):</strong></p>
     <pre><code class="ex">curl -u "admin:&lt;API_KEY&gt;" -X POST {{HOST}}/delete/everyone \
   -H "Content-Type: application/json" \
@@ -1830,6 +2112,7 @@ const docHTML = `<!doctype html>
         <tr><td><code>PORT</code></td><td>Tidak</td><td>Port HTTP (default <code>8080</code>).</td></tr>
         <tr><td><code>WEBHOOK_URL</code></td><td>Tidak</td><td>URL webhook eksternal awal. Bila diisi, menimpa nilai dari Web UI tiap restart.</td></tr>
         <tr><td><code>WEBHOOK_INTERNAL</code></td><td>Tidak</td><td><code>true</code>/<code>false</code> untuk status awal webhook internal (default <code>false</code>, menimpa switch Web UI tiap restart).</td></tr>
+        <tr><td><code>HISTORY_TTL_HOURS</code></td><td>Tidak</td><td>Lama simpan riwayat pesan teks di <code>messages.db</code> dalam jam (default <code>168</code> = 7&times;24 jam; <code>0</code> = nonaktif).</td></tr>
         <tr><td><code>DEVICE_NAME</code></td><td>Tidak</td><td>Nama perangkat di <em>Perangkat Tertaut</em> (default <code>Chrome (Linux)</code>).</td></tr>
         <tr><td><code>DEVICE_PLATFORM</code></td><td>Tidak</td><td>Icon platform: <code>CHROME</code>, <code>DESKTOP</code>, <code>FIREFOX</code>, <code>SAFARI</code>, <code>EDGE</code>, <code>OPERA</code>, <code>IPAD</code>, atau <code>ANDROID_TABLET</code>.</td></tr>
       </tbody>
