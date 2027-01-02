@@ -220,3 +220,23 @@ func (m *Manager) handleBinding(w http.ResponseWriter, r *http.Request) {
 	m.setBindCookie(w, r, id, exp+"."+m.bindSignature(id, hash, exp), int(bindTTL/time.Second))
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "account_id": id})
 }
+
+// confirmDelete: API_KEY saja tidak boleh menghapus akun; password akun target wajib.
+func (m *Manager) confirmDelete(w http.ResponseWriter, r *http.Request, id string) bool {
+	if masterFullAccess() {
+		return true
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	var req struct {
+		Password string `json:"password"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	passMu.Lock()
+	defer passMu.Unlock()
+	hash, err := m.passHash(id)
+	if err != nil || hash == "" || req.Password == "" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "hapus akun memerlukan password akun tersebut"})
+		return false
+	}
+	return checkPassword(w, id, hash, req.Password)
+}

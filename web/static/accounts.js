@@ -20,7 +20,7 @@ function renderAccounts(d) {
     btn(a.unlocked ? 'Buka akun' : a.has_password ? 'Masukkan password' : 'Pasang password', () => { $('acctSelect').value = a.account_id; switchAccount(a.account_id); showView('home'); }, ' ');
     if (isMaster && a.unlocked) btn(a.has_token ? 'Reset token' : 'Buat token', () => rotateToken(a.account_id));
     if (a.unlocked && a.connected) btn('Putuskan WhatsApp', () => unlinkAccount(a.account_id));
-    if (isMaster && a.account_id !== 'default' && (a.unlocked || !a.has_password)) btn('Hapus akun', () => deleteAccount(a.account_id), 'danger');
+    if (isMaster && a.account_id !== 'default' && a.account_id === currentAcct && a.unlocked && a.has_password) btn('Hapus akun', () => deleteAccount(a.account_id), 'danger');
     row.append(head, dl, act);
     return row;
   }));
@@ -51,6 +51,13 @@ function unlinkAccount(id) {
     acctCall('/logout', postJSON({ account_id: id }, id), () => say('acctMsg', 'WhatsApp diputuskan.', 'oktxt'));
 }
 function deleteAccount(id) {
-  if (prompt('Akun, sesi, dan riwayatnya akan dihapus permanen. Ketik "' + id + '" untuk konfirmasi.') !== id) return;
-  acctCall('/accounts?account_id=' + encodeURIComponent(id), { method: 'DELETE' }, () => { if (currentAcct === id) switchAccount('default'); say('acctMsg', 'Akun dihapus.', 'oktxt'); });
+  $('delTitle').textContent = 'Hapus akun ' + id; $('delPass').value = ''; say('delErr', ''); $('delDialog').showModal();
+}
+async function confirmDeleteAccount(e) {
+  e.preventDefault();
+  const id = currentAcct;
+  const res = await safeFetch('/accounts?account_id=' + encodeURIComponent(id), { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: $('delPass').value }) });
+  const d = await res.json();
+  if (!res.ok) { say('delErr', d.error || 'Gagal menghapus akun', 'err'); return; }
+  $('delDialog').close(); switchAccount('default'); await loadAccounts(); refresh(); say('acctMsg', 'Akun dihapus.', 'oktxt');
 }

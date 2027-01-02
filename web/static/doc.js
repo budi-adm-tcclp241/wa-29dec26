@@ -13,7 +13,7 @@ const E = [
 ['Akun','GET','/accounts','t','Daftar akun. Token akun hanya melihat miliknya.',null,'',R('"is_master":true,"max_accounts":5,"count":1,"accounts":[{'+ID+',"label":"CS Toko","status":"connected","connected":true,"device_name":"Chrome (Linux)","device_platform":"CHROME","webhook_active":false,"group_listen_mode":"all","has_token":true}]'),''],
 ['Akun','POST','/accounts','m','Membuat akun. Token dibuat terpisah setelah password dipasang.',{id:'cs_toko',label:'CS Toko'},'id*: 2-32 huruf/angka/_/-; label; device_name; device_platform',R('"ok":true,"account_id":"cs_toko","label":"CS Toko"'),'400 id tidak valid atau batas akun; 403 bukan master; 409 id sudah ada'],
 ['Akun','POST','/accounts/token','m','Membuat atau mengganti token. Token lama langsung mati.',{account_id:'cs_toko'},'account_id (kosong: header, lalu default)',R('"ok":true,"account_id":"cs_toko","account_token":"wa_acc_..."'),'403 bukan master; 404 akun tidak ada'],
-['Akun','DELETE','/accounts?account_id=cs_toko','m','Menghapus akun, sesi, dan riwayatnya secara permanen.',null,'account_id* (query); default tidak bisa dihapus',R('"ok":true,"deleted_account_id":"cs_toko"'),'400 tanpa id/default; 403; 404'],
+['Akun','DELETE','/accounts?account_id=cs_toko','m','Menghapus akun, sesi, dan riwayatnya secara permanen.',{password:'password-akun'},'account_id* (query); password* (password akun target); default tidak bisa dihapus',R('"ok":true,"deleted_account_id":"cs_toko"'),'400 tanpa id/default; 403 bukan master atau password salah/belum dipasang; 404; 429'],
 ['Koneksi','GET','/status','t','Status, QR (data URI), kode pairing, webhook, riwayat, filter.',null,'',R(ID+',"jid":"628111@s.whatsapp.net","status":"connected","connected":true,"qr_base64":"","pair_code":"","last_error":"","webhook_url":"","webhook_active":false,"webhook_internal_enabled":false,"webhook_internal_count":0,"webhook_internal_limit":50,"history_enabled":true,"history_ttl_hours":168,"group_listen_mode":"all","allowed_groups_count":0'),'404 akun tidak ditemukan'],
 ['Koneksi','POST','/pair','t','Meminta kode pairing sebagai pengganti scan QR.',{phone:'08123456789'},'phone*: 08... atau 628...',R('"account_id":"cs_toko","pair_code":"ABCD-1234"'),'400 nomor tidak valid atau sudah login; 500 gagal ke server WA'],
 ['Koneksi','POST','/logout','t','Memutus WhatsApp lalu menyiapkan QR baru. Master wajib menyebut akun.',{account_id:'cs_toko'},'account_id (master: body atau header, harus sama)',R('"ok":true,"account_id":"cs_toko","status":"awaiting_pair","qr_ready":true'),'400 akun tidak disebut/tidak cocok; 404'],
@@ -34,8 +34,8 @@ function sample([, m, path, acc, , body]) {
   const tk = $('tk').value || (acc === 'm' ? '<API_KEY>' : '<TOKEN>'), h = {};
   if (acc !== 'p') h.Authorization = 'Bearer ' + tk;
   if (acc === 't' && $('ac').value) h['X-Account-ID'] = $('ac').value;
-  if (m === 'POST') h['Content-Type'] = 'application/json';
-  const b = m === 'POST' ? JSON.stringify(body || {}).replace('<TOKEN>', tk) : '';
+  if (m === 'POST' || body) h['Content-Type'] = 'application/json';
+  const b = m === 'POST' || body ? JSON.stringify(body || {}).replace('<TOKEN>', tk) : '';
   if (lang === 'curl') return [`curl -X ${m} "${host}${path}"`, ...Object.entries(h).map(([k, v]) => `  -H "${k}: ${v}"`), ...(b ? [`  -d '${b}'`] : [])].join(' \\\n');
   if (lang === 'JavaScript') return `const res = await fetch("${host}${path}", {\n  method: "${m}",\n  headers: ${J(h)}${b ? `,\n  body: JSON.stringify(${b})` : ''}\n});\nconst data = await res.json();\nif (!res.ok) throw new Error(data.error);\nconsole.log(data);`;
   return `import json, requests\n\nres = requests.request(\n    "${m}", "${host}${path}",\n    headers=${JSON.stringify(h)},${b ? `\n    data=json.dumps(json.loads('${b}')),` : ''}\n    timeout=30,\n)\nprint(res.status_code, res.json())`;

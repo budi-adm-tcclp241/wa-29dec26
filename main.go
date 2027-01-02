@@ -1747,8 +1747,7 @@ func (m *Manager) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "akun tidak ditemukan"})
 			return
 		}
-		if hash, err := m.passHash(id); err != nil || (hash != "" && !m.canAccess(r, info, id)) {
-			writeLocked(w, id)
+		if !m.confirmDelete(w, r, id) {
 			return
 		}
 		sess.stopOnce.Do(func() { close(sess.stopCh) })

@@ -31,6 +31,9 @@
 <label class="field">Password akun<input id="gatePass" type="password" required autocomplete="current-password"></label>
 <label class="field" id="gateAgainBox">Ulangi password<input id="gateAgain" type="password" autocomplete="new-password"></label>
 <button id="gateBtn">Buka akun</button><div class="msg" id="gateMsg" role="status"></div></form>
+<dialog id="delDialog"><form onsubmit="confirmDeleteAccount(event)"><h2 id="delTitle"></h2><p class="muted">Akun, sesi WhatsApp, dan riwayatnya dihapus permanen.</p>
+<label class="field">Password akun ini<input id="delPass" type="password" required autocomplete="off"></label>
+<div class="btn-row"><button class="danger">Hapus permanen</button><button type="button" class="sec" onclick="$('delDialog').close()">Batal</button></div><div class="msg err" id="delErr" role="status"></div></form></dialog>
 <dialog id="pwDialog"><form onsubmit="changePassword(event)"><h2>Ganti password akun</h2><p class="muted">Browser lain yang terikat ke akun ini akan terlepas.</p>
 <label class="field">Password lama<input id="pwOld" type="password" required autocomplete="current-password"></label>
 <label class="field">Password baru (minimal 8 karakter)<input id="pwNew" type="password" required minlength="8" autocomplete="new-password"></label>
